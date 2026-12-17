@@ -146,19 +146,17 @@ def _mem_total_gb() -> float:
     return 0.0
 
 
-def doctor_report() -> tuple[bool, str]:
-    """Inspect host readiness for running Windows, Linux, and macOS VMs and return `(ok, report)`.
+def doctor_data() -> dict[str, Any]:
+    """Inspect host readiness and return a machine-readable diagnostics dictionary.
 
     @agent gemini-4-neon
     """
-    lines: list[str] = []
-    ok = True
+    blockers: list[str] = []
 
     kvm = Path("/dev/kvm")
     kvm_ok = kvm.exists() and os.access(kvm, os.R_OK | os.W_OK)
     if not kvm_ok:
-        ok = False
-    lines.append(f"[{'ok' if kvm_ok else 'FAIL'}] /dev/kvm: {'accessible' if kvm_ok else 'missing or no rw permission (enable SVM/VT-x and join kvm group)'}")
+        blockers.append("/dev/kvm missing or no rw permission (enable SVM/VT-x and join kvm group)")
 
     rt = runtime_bin()
     rt_path = shutil.which(rt)
@@ -169,37 +167,107 @@ def doctor_report() -> tuple[bool, str]:
         rt_ver = v.stdout.strip().splitlines()[0] if v.stdout.strip() else ""
         rt_ok = v.returncode == 0
     if not rt_ok:
-        ok = False
-    lines.append(f"[{'ok' if rt_ok else 'FAIL'}] runtime: {rt_ver or 'install podman (recommended) or docker'}")
+        blockers.append("install podman (recommended) or docker")
 
     gpu_ok = has_dri_gpu()
-    lines.append(f"[{'ok' if gpu_ok else 'info'}] /dev/dri GPU: {'render node accessible (Linux VMs use virgl/Venus)' if gpu_ok else 'not available (Linux VMs will use software rendering)'}")
 
     data_home = home_dir()
     reflink = _supports_reflink(data_home)
     usage = shutil.disk_usage(data_home)
-    free_gb = usage.free / (1024**3)
+    free_gb = round(usage.free / (1024**3), 1)
     disk_ok = free_gb >= 20
-    lines.append(f"[{'ok' if disk_ok else 'warn'}] storage: {data_home} ({free_gb:.0f} GiB free, {'reflink CoW' if reflink else 'no reflink CoW — clones copy full disk'})")
 
-    ram_gb = _mem_total_gb()
+    ram_gb = round(_mem_total_gb(), 1)
     cpus = os.cpu_count() or 1
     max_parallel = max(1, int((ram_gb - 6) // 8)) if ram_gb else 1
-    lines.append(f"[ok] host capacity: {ram_gb:.0f} GiB RAM, {cpus} CPUs (recommended parallel 8G VMs: up to {min(3, max_parallel)})")
 
     ff = shutil.which("ffmpeg")
-    lines.append(f"[{'ok' if ff else 'info'}] ffmpeg: {'installed (high-quality GIF recording)' if ff else 'not found (Pillow GIF fallback)'}")
+    goldens_set = {p.parent.name for p in golden_dir().glob("*/golden.json")}
+    goldens = {os_name: (os_name in goldens_set) for os_name in OS_SPECS}
+    snapshots = sorted(p.parent.name for p in snapshots_dir().glob("*/snapshot.json"))
 
-    goldens = {p.parent.name for p in golden_dir().glob("*/golden.json")}
-    for os_name in OS_SPECS:
-        if os_name in goldens:
+    return {
+        "ok": kvm_ok and rt_ok,
+        "kvm": {
+            "ok": kvm_ok,
+            "path": "/dev/kvm",
+            "detail": "accessible" if kvm_ok else "missing or no rw permission (enable SVM/VT-x and join kvm group)",
+        },
+        "runtime": {
+            "ok": rt_ok,
+            "name": Path(rt).name,
+            "path": rt_path or "",
+            "version": rt_ver,
+        },
+        "gpu": {
+            "available": gpu_ok,
+            "detail": (
+                "render node accessible (Linux VMs use virgl/Venus)"
+                if gpu_ok
+                else "not available (Linux VMs will use software rendering)"
+            ),
+        },
+        "storage": {
+            "path": str(data_home),
+            "free_gib": free_gb,
+            "ok": disk_ok,
+            "reflink": reflink,
+        },
+        "capacity": {
+            "ram_gib": ram_gb,
+            "cpus": cpus,
+            "recommended_parallel_8g": min(3, max_parallel),
+        },
+        "ffmpeg": {
+            "installed": bool(ff),
+            "path": ff or "",
+        },
+        "goldens": goldens,
+        "snapshots": snapshots,
+        "blockers": blockers,
+    }
+
+
+def doctor_report(as_json: bool = False) -> tuple[bool, str]:
+    """Inspect host readiness for running Windows, Linux, and macOS VMs and return `(ok, report)`.
+
+    @agent gemini-4-neon
+    """
+    data = doctor_data()
+    ok = bool(data["ok"])
+    if as_json:
+        return ok, json.dumps(data, indent=2)
+
+    lines: list[str] = []
+    lines.append(f"[{'ok' if data['kvm']['ok'] else 'FAIL'}] /dev/kvm: {data['kvm']['detail']}")
+    rt_text = data["runtime"]["version"] or "install podman (recommended) or docker"
+    lines.append(f"[{'ok' if data['runtime']['ok'] else 'FAIL'}] runtime: {rt_text}")
+    lines.append(f"[{'ok' if data['gpu']['available'] else 'info'}] /dev/dri GPU: {data['gpu']['detail']}")
+
+    st = data["storage"]
+    cow = "reflink CoW" if st["reflink"] else "no reflink CoW — clones copy full disk"
+    lines.append(f"[{'ok' if st['ok'] else 'warn'}] storage: {st['path']} ({st['free_gib']:.0f} GiB free, {cow})")
+
+    cap = data["capacity"]
+    lines.append(
+        f"[ok] host capacity: {cap['ram_gib']:.0f} GiB RAM, {cap['cpus']} CPUs "
+        f"(recommended parallel 8G VMs: up to {cap['recommended_parallel_8g']})"
+    )
+
+    ff_ok = data["ffmpeg"]["installed"]
+    lines.append(
+        f"[{'ok' if ff_ok else 'info'}] ffmpeg: "
+        f"{'installed (high-quality GIF recording)' if ff_ok else 'not found (Pillow GIF fallback)'}"
+    )
+
+    for os_name, ready in data["goldens"].items():
+        if ready:
             lines.append(f"[ok] golden {os_name}: ready")
         else:
             lines.append(f"[info] golden {os_name}: not built yet -> run `agent-vm build {os_name}`")
 
-    snaps = list(snapshots_dir().glob("*/snapshot.json"))
-    if snaps:
-        lines.append(f"[ok] snapshots: {len(snaps)} saved")
+    if data["snapshots"]:
+        lines.append(f"[ok] snapshots: {len(data['snapshots'])} saved")
 
     return ok, "\n".join(lines)
 

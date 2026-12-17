@@ -46,13 +46,16 @@ npx skills add 1zun4/agent-vm
 # Claude Code plugin marketplace
 claude plugin marketplace add 1zun4/agent-vm
 claude plugin install agent-vm@agent-vm
+
+# Codex plugin (ships .codex-plugin/plugin.json + codex-mcp.json)
+codex mcp add agent-vm -- uvx --from git+https://github.com/1zun4/agent-vm agent-vm-mcp
 ```
 
 Or install the CLI and MCP server directly with [uv](https://docs.astral.sh/uv/):
 
 ```sh
 uv tool install "git+https://github.com/1zun4/agent-vm"
-agent-vm doctor
+agent-vm doctor            # or `agent-vm doctor --json` for machine-readable checks
 agent-vm setup mcp --client claude    # or codex, cursor, windsurf, print
 ```
 
@@ -81,19 +84,22 @@ Measured on a Linux desktop (64 GiB RAM, btrfs reflinks, rootless Podman, Arc B5
 
 ## MCP Tools
 
-The persistent `agent-vm-mcp` server returns the updated display inline after every input action along with a `changed` / `unchanged` visual diff flag so agents spot swallowed clicks or frozen windows right away.
+The persistent `agent-vm-mcp` server returns the updated display inline after every input action along with a `changed` / `unchanged` visual diff flag so agents spot swallowed clicks or frozen windows right away. Every interactive tool also accepts `screenshot=False` (skip vision tokens), `include_ui=True` (return the fresh compact UI tree in the same turn), and `window="App"` (scope both lookup and screenshot crop to one window).
 
 | Tool | What it does |
 | --- | --- |
-| `vm_doctor` | Checks `/dev/kvm`, Podman/Docker, `/dev/dri`, reflink CoW, RAM budget, and built golden images |
+| `vm_doctor` | Checks `/dev/kvm`, Podman/Docker, `/dev/dri`, reflink CoW, RAM budget, and built golden images (`as_json=True` for structured JSON) |
 | `vm_list` | Lists golden images, saved snapshots, and running or kept VMs |
 | `vm_up` / `vm_down` / `vm_view` | Boots a fresh clone (or snapshot), tears it down, or prints web/VNC/RDP/SSH/shared paths |
-| `vm_screenshot` | Captures screen as JPEG or PNG, with optional `crop=[x, y, w, h]` for 1:1 inspection |
-| `vm_ui` | Lists visible controls as `x y role name` (Windows UIA, Linux AT-SPI, macOS AX/windows) |
-| `vm_click` / `vm_move` / `vm_drag` / `vm_scroll` | Drives the pointer by pixel or element name (supports `a\|b` OR targets) |
+| `vm_windows` / `vm_focus_window` | Lists visible top-level windows with bounds/focus state and raises/focuses a target window |
+| `vm_screenshot` | Captures screen as JPEG or PNG, with optional `window="App"` (`focus=True`) or `crop=[x, y, w, h]` for 1:1 inspection |
+| `vm_ui` | Lists visible controls with `snapshot_id` and `#index` handles (defaults to `interactive_only=True`, optional `window="App"`) |
+| `vm_click` / `vm_move` / `vm_drag` / `vm_scroll` | Drives the pointer by pixel, `#element_index` (with stale `snapshot_id` guard), or `text` (`a\|b` OR targets); `semantic=True` invokes directly |
+| `vm_perform_action` | Invokes a semantic accessibility action (`invoke`, `toggle`, `select`, `expand`, `click`, `press`, `activate`, `focus`) directly on Windows UIA / Linux AT-SPI |
+| `vm_set_value` | Writes arbitrary Unicode text or slider/spinner values directly through Windows UIA `ValuePattern` / Linux AT-SPI `EditableText` and verifies readback |
 | `vm_type` / `vm_key` | Sends US-layout typing and key chords (`["ctrl-a", "delete"]`, `["win-r"]`, `["cmd-down"]`) |
-| `vm_batch` | Runs a JSON sequence of clicks, typing, keys, scrolls, drags, and waits in one round trip |
-| `vm_wait_for` | Polls until any target in `"Launch\|Consent\|Error"` appears on screen |
+| `vm_batch` | Runs a JSON sequence of clicks, `set_value`, `perform_action`, `focus_window`, typing, keys, scrolls, drags, and waits in one round trip |
+| `vm_wait_for` | Polls until any target in `"Launch\|Consent\|Error"` appears on screen (optionally scoped to `window`) |
 | `vm_wait_change` | Waits until the display changes (`change`) or stops changing (`stable`) |
 | `vm_exec` | Runs PowerShell/sh headless, as Linux `user="ci"`, or visibly inside the desktop session (`desktop`, `detach`) |
 | `vm_copy` | Copies files or whole directories in/out (`:` marks the guest path) |
@@ -139,6 +145,16 @@ A few lessons baked into the tools and `skills/agent-vm/SKILL.md` after using th
 - **Windows graphics:** Windows VMs render OpenGL on CPU via Mesa `llvmpipe` and D3D via WARP (same as GitHub Actions Windows runners). Good for functional UI and WebView2 tests, not GPU driver benchmarks.
 - **Linux graphics:** Passes `/dev/dri` through automatically via virgl/Venus when a render node is readable; falls back to software rendering on headless servers without DRI.
 - **macOS:** Runs x86_64 macOS 14 Sonoma without Metal or Apple Silicon coverage. Building the macOS image requires clicking through Disk Utility and Setup Assistant once. Apple's macOS license only permits running macOS on Apple-branded hardware; deciding whether to build or use the macOS image is up to you.
+
+## Inspiration & Design Sources
+
+Several interaction and accessibility contracts in `agent-vm` are directly inspired by **[agent-sh/computer-use-linux](https://github.com/agent-sh/computer-use-linux)** and adapted to cross-platform Windows, Linux, and macOS KVM guests:
+
+- **Direct semantic actions & verified `set_value`**: invoking accessibility actions (`vm_perform_action`) and writing Unicode strings directly to editable controls with readback verification (`vm_set_value`) instead of relying solely on keyboard layout synthesis and pixel coordinates.
+- **Compact `interactive_only` trees & `snapshot_id` guards**: filtering static-text noise by default while keeping stable `#element_index` handles bound to a `snapshot_id` so stale clicks are rejected cleanly.
+- **Window-scoped observation**: listing/focusing windows (`vm_windows`, `vm_focus_window`) and scoping both `vm_ui` and `vm_screenshot` crops to a single window.
+- **Single-round-trip observation controls**: per-action `screenshot=False` and `include_ui=True` flags so agents can step through UI forms on compact text trees without spending vision tokens on every click.
+- **Structured diagnostics & plugin packaging**: machine-readable `agent-vm doctor --json` and bundled `.codex-plugin` / `.claude-plugin` manifests.
 
 ## Development
 

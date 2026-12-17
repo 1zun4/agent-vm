@@ -14,9 +14,9 @@ If `agent-vm` or its MCP server (`vm_up`, `vm_click`, etc.) is not installed yet
 1. **Install the CLI + MCP server** (requires Python 3.11+ and `uv`):
    ```sh
    uv tool install "git+https://github.com/1zun4/agent-vm"
-   agent-vm doctor
+   agent-vm doctor --json
    ```
-   Check `doctor` output before continuing: `/dev/kvm` and either `podman` (recommended) or `docker` must be green.
+   Check `doctor` output before continuing: `kvm.ok` and `runtime.ok` must be true (`podman` recommended, or `docker`).
 
 2. **Wire up the MCP server** for the user's client (re-open or start a new session after registering):
    ```sh
@@ -35,39 +35,50 @@ If `agent-vm` or its MCP server (`vm_up`, `vm_click`, etc.) is not installed yet
 
 ## Prefer MCP Over CLI for Live Testing
 
-Use the `agent-vm` MCP tools (`vm_up`, `vm_batch`, `vm_click`, `vm_ui`, `vm_wait_for`, `vm_wait_change`, `vm_exec`, `vm_copy`, `vm_snapshot`, `vm_restore`, `vm_record_start`, `vm_record_stop`, `vm_down`). Every interactive tool returns the updated screen inline as a compact JPEG (10x smaller than PNG) plus a `changed` / `unchanged` visual diff flag.
+Use the `agent-vm` MCP tools (`vm_up`, `vm_windows`, `vm_focus_window`, `vm_ui`, `vm_click`, `vm_perform_action`, `vm_set_value`, `vm_batch`, `vm_wait_for`, `vm_wait_change`, `vm_exec`, `vm_copy`, `vm_snapshot`, `vm_restore`, `vm_record_start`, `vm_record_stop`, `vm_down`). Every interactive tool returns the updated screen inline as a compact JPEG (10x smaller than PNG) plus a `changed` / `unchanged` visual diff flag — or pass `screenshot=False, include_ui=True` to navigate purely on compact accessibility trees with zero vision tokens.
 
-## Efficiency Rules (Learned From Real Cross-Platform Releases)
+## Efficiency Rules (Learned From Real Cross-Platform Releases & `computer-use-linux`)
 
 1. **Boot OSes in parallel, respecting host RAM.**
-   Check `vm_doctor` for the parallel VM budget (8G per VM). Boot `test-win`, `test-linux`, and `test-macos` concurrently with parallel `vm_up` calls (~20s total instead of 60s sequential), then copy installers in parallel. Tear down each VM as soon as its OS passes to free RAM immediately.
+   Check `vm_doctor(as_json=True)` for the parallel VM budget (8G per VM). Boot `test-win`, `test-linux`, and `test-macos` concurrently with parallel `vm_up` calls (~10-20s total instead of 60s sequential), then copy installers in parallel. Tear down each VM as soon as its OS passes to free RAM immediately.
 
-2. **Batch multi-step UI flows with `vm_batch`.**
+2. **Use `interactive_only` trees, `#element_index`, and `window` scoping.**
+   - Call `vm_ui(name="w1", window="MyApp")` — it returns a compact list of interactive controls tagged `#1`, `#2`, ... plus a `snapshot_id` (e.g. `s1`).
+   - Target exact controls with `element_index=5, snapshot_id="s1"` instead of guessing substrings or coordinates; stale `snapshot_id` values are refused automatically.
+   - Pass `interactive_only=False` when you need to read static text labels (the `#index` numbers stay identical).
+   - Use `vm_screenshot(name="w1", window="MyApp", focus=True)` to raise an app and crop out taskbar/desktop noise.
+
+3. **Prefer `vm_set_value` for text/Unicode and `vm_perform_action` for overlap-proof controls.**
+   - `vm_set_value` writes arbitrary Unicode (`äöü`, URLs, paths) directly through Windows UIA `ValuePattern` or Linux AT-SPI `EditableText` and verifies readback (`verified=true/false`) — no US-ASCII keyboard limitation.
+   - `vm_perform_action` (or `vm_click(..., semantic=True)`) invokes buttons, checkboxes, and tabs directly even when another window partially overlaps.
+   - Skip unnecessary vision tokens during repetitive form steps by passing `screenshot=False, include_ui=True`.
+
+4. **Batch multi-step UI flows with `vm_batch`.**
    Never spend 4 separate LLM turns filling a login form or wizard. Pack predictable sequences into one `vm_batch` call:
    ```json
    [
-     {"action": "click", "text": "Username"},
-     {"action": "type", "text": "TestUser"},
-     {"action": "click", "text": "Offline login"},
-     {"action": "wait_for", "text": "Launch|Continue|Error", "timeout": 15}
+     {"action": "focus_window", "window": "MyApp"},
+     {"action": "set_value", "text": "Username", "value": "TestÜser"},
+     {"action": "click", "text": "Offline login", "semantic": true},
+     {"action": "wait_for", "text": "Launch|Continue|Error", "window": "MyApp", "timeout": 15}
    ]
    ```
    `vm_batch` stops immediately on any failing step and returns the screenshot at the exact failure point.
 
-3. **Use OR targets in `vm_wait_for` and visual waits in `vm_wait_change`.**
+5. **Use OR targets in `vm_wait_for` and visual waits in `vm_wait_change`.**
    - Pass pipe-separated targets to wake up immediately on EITHER the happy path OR an unexpected dialog/error:
      `vm_wait_for(name="w1", text="Launch|Consent|Error|Crash|Continue", timeout=60)`
    - Use `vm_wait_change(name="w1", mode="stable", stable_for=2.0)` instead of blind sleeps when waiting for animations or loading screens to settle.
    - Use `vm_screenshot(name="w1", crop=[x, y, w, h])` to zoom in at 1:1 resolution on tiny error text or icons.
 
-4. **Snapshot after heavy setup for multi-case testing.**
+6. **Snapshot after heavy setup for multi-case testing.**
    If your app needs an installer run or a large download before running 5 test cases, install once and checkpoint:
    ```
    vm_snapshot(name="w1", tag="app-installed")
    ```
    Then run each test case from a clean reset (`vm_restore("w1", "app-installed")`) or fan out parallel VMs from that checkpoint (`vm_up("case-1", from_snapshot="app-installed")`).
 
-5. **Record GIF evidence for PRs and bug reports.**
+7. **Record GIF evidence for PRs and bug reports.**
    Call `vm_record_start(name="w1", interval=1.0, badge="Windows 11")` before a flow and `vm_record_stop(name="w1", output="/tmp/repro.gif")` afterwards. Every click gets a subtle marker and action label automatically.
 
 ## OS-Specific Pitfalls & Test Recipes
@@ -98,17 +109,22 @@ Use the `agent-vm` MCP tools (`vm_up`, `vm_batch`, `vm_click`, `vm_ui`, `vm_wait
 ## CLI Quick Reference
 
 ```sh
-agent-vm doctor
+agent-vm doctor [--json]
 agent-vm list
 agent-vm up w1 --os windows [--keep] [--from SNAPSHOT] [--ram 8G --cpus 6]
 agent-vm view w1
+agent-vm windows w1
+agent-vm focus w1 'Calculator'
 agent-vm exec w1 [--desktop|--detach] [--user ci] [--cwd DIR] -- '<command>'
 agent-vm cp w1 ./installer.exe ':C:\Users\ci\Desktop\installer.exe'
-agent-vm ui w1 [--text Login] [--role button]
-agent-vm click w1 --text 'Install'
+agent-vm ui w1 [--window App] [--text Login] [--role button] [--all]
+agent-vm screenshot w1 out.png [--window App] [--focus]
+agent-vm click w1 [--index 5 --snapshot s1 | --text 'Install'] [--window App] [--semantic]
+agent-vm action w1 --text 'Install' [--verb invoke]
+agent-vm set-value w1 'Grüß Gott' --text 'Username' [--window App]
 agent-vm type w1 'TestUser' --enter
 agent-vm batch w1 -f steps.json
-agent-vm wait w1 'Finish|Error' --timeout 60
+agent-vm wait w1 'Finish|Error' [--window App] --timeout 60
 agent-vm snapshot save installed w1
 agent-vm snapshot restore installed w1
 agent-vm watch w1 --every 1 --seconds 15 --gif demo.gif --badge 'Windows 11'

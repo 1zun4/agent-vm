@@ -1,0 +1,29 @@
+{
+  "name": "agent-vm",
+  "version": "0.2.0",
+  "description": "Fast, disposable Windows 11, Ubuntu Desktop, and macOS 14 VMs on a local Linux KVM host, driven live by coding agents over MCP and CLI.",
+  "author": {
+    "name": "Izuna",
+    "url": "https://github.com/1zun4"
+  },
+  "homepage": "https://github.com/1zun4/agent-vm",
+  "repository": "https://github.com/1zun4/agent-vm",
+  "license": "MIT",
+  "keywords": ["vm", "testing", "windows", "linux", "macos", "kvm", "mcp", "computer-use"],
+  "skills": "./skills/",
+  "mcpServers": "./codex-mcp.json",
+  "interface": {
+    "displayName": "agent-vm",
+    "shortDescription": "Disposable Windows 11, Ubuntu Desktop, and macOS 14 VMs for coding agents.",
+    "longDescription": "Boot fresh copy-on-write Windows 11, Ubuntu Desktop (virgl/Venus GPU), and macOS 14 VMs in 10-20s, inspect compact accessibility trees with stable #index handles, drive apps with semantic actions and Unicode set_value, batch multi-step flows, snapshot checkpoints, and record annotated GIFs.",
+    "developerName": "Izuna",
+    "category": "Developer Tools",
+    "capabilities": ["Interactive", "Write"],
+    "websiteURL": "https://github.com/1zun4/agent-vm",
+    "defaultPrompt": [
+      "Check if this host is ready for agent-vm",
+      "Boot a Windows 11 VM and test my installer",
+      "Run a cross-platform UI check across Windows, Linux, and macOS"
+    ]
+  }
+}

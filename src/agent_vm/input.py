@@ -8,7 +8,14 @@ from typing import Any
 
 from .core import Vm, die, qmp
 from .screen import ACTIVE_RECORDERS, capture_image, record_action, screen_size, wait_screen_change
-from .ui import find_element, wait_for_element
+from .ui import (
+    find_element,
+    focus_window,
+    get_cached_element,
+    perform_action,
+    set_element_value,
+    wait_for_element,
+)
 
 SHIFTED = dict(zip('~!@#$%^&*()_+{}|:"<>?', "`1234567890-=[]\\;',./"))
 QCODES = {
@@ -163,18 +170,34 @@ def resolve_target(
     text: str | None = None,
     role: str | None = None,
     nth: int = 0,
+    element_index: int | None = None,
+    snapshot_id: str | None = None,
+    window: str | None = None,
 ) -> tuple[float, float, str]:
-    """Resolve pixel coordinates or a named accessibility element into `(x, y, description)`.
+    """Resolve pixel coordinates, `#element_index`, or a named accessibility element into `(x, y, description)`.
 
     @agent gemini-4-neon
     """
+    if element_index is not None:
+        element = get_cached_element(vm, element_index, snapshot_id=snapshot_id)
+        label = element["name"] or "(unnamed)"
+        return (
+            float(element["x"]),
+            float(element["y"]),
+            f"#{element['id']} {element['role']} {label!r} at {element['x']},{element['y']}",
+        )
     if text:
-        element = find_element(vm, text, role=role, nth=nth)
+        element = find_element(vm, text, role=role, nth=nth, window=window)
         if not element:
-            raise ValueError(f"no element named {text!r} on screen; call vm_ui to list visible controls")
-        return float(element["x"]), float(element["y"]), f"{element['role']} {element['name']!r} at {element['x']},{element['y']}"
+            scope = f" in window {window!r}" if window else ""
+            raise ValueError(f"no element named {text!r}{scope} on screen; call vm_ui to list visible controls")
+        return (
+            float(element["x"]),
+            float(element["y"]),
+            f"#{element['id']} {element['role']} {element['name']!r} at {element['x']},{element['y']}",
+        )
     if x is None or y is None:
-        raise ValueError("specify x and y, or text")
+        raise ValueError("specify x and y, element_index, or text")
     return float(x), float(y), f"at {int(x)},{int(y)}"
 
 
@@ -185,7 +208,8 @@ def run_batch(
 ) -> list[str]:
     """Execute a sequence of UI input steps in a single round trip, returning a log of completed steps.
 
-    Supported actions: `click`, `move`, `type`, `key`, `scroll`, `drag`, `sleep`, `wait_for`, `wait_change`.
+    Supported actions: `click`, `move`, `type`, `key`, `scroll`, `drag`, `sleep`,
+    `wait_for`, `wait_change`, `set_value`, `perform_action`, `focus_window`.
 
     @agent gemini-4-neon
     """
@@ -195,6 +219,85 @@ def run_batch(
         action = str(step.get("action", "")).lower().strip()
         try:
             if action == "click":
+                semantic = bool(step.get("semantic", False))
+                button = str(step.get("button", "left"))
+                double = bool(step.get("double", False))
+                if semantic and button == "left" and not double and (step.get("element_index") is not None or step.get("text")):
+                    res = perform_action(
+                        vm,
+                        element_index=step.get("element_index"),
+                        snapshot_id=step.get("snapshot_id"),
+                        text=step.get("text"),
+                        role=step.get("role"),
+                        window=step.get("window"),
+                        nth=int(step.get("nth", 0)),
+                    )
+                    if not res.get("ok"):
+                        raise RuntimeError(str(res.get("error") or "semantic click failed"))
+                    el = res["element"]
+                    log.append(f"{idx + 1}. invoked ({res.get('action')}) #{el['id']} {el['role']} {el['name']!r}")
+                else:
+                    px, py, note = resolve_target(
+                        vm,
+                        x=step.get("x"),
+                        y=step.get("y"),
+                        text=step.get("text"),
+                        role=step.get("role"),
+                        nth=int(step.get("nth", 0)),
+                        element_index=step.get("element_index"),
+                        snapshot_id=step.get("snapshot_id"),
+                        window=step.get("window"),
+                    )
+                    if recording:
+                        caption_target = step.get("text") or (
+                            f"#{step['element_index']}" if step.get("element_index") is not None else f"{int(px)},{int(py)}"
+                        )
+                        record_action(vm, capture_image(vm), caption=f"click {caption_target}", cursor=(px, py), clicked=True)
+                    pointer(vm, px, py, [button] * (2 if double else 1))
+                    log.append(f"{idx + 1}. clicked {note}")
+            elif action == "perform_action":
+                res = perform_action(
+                    vm,
+                    element_index=step.get("element_index"),
+                    snapshot_id=step.get("snapshot_id"),
+                    text=step.get("text"),
+                    role=step.get("role"),
+                    window=step.get("window"),
+                    nth=int(step.get("nth", 0)),
+                    action=step.get("verb") or step.get("op"),
+                )
+                if not res.get("ok"):
+                    raise RuntimeError(str(res.get("error") or "perform_action failed"))
+                el = res["element"]
+                log.append(f"{idx + 1}. action {res.get('action')} on #{el['id']} {el['role']} {el['name']!r}")
+            elif action == "set_value":
+                if "value" not in step:
+                    raise ValueError("set_value requires `value`")
+                res = set_element_value(
+                    vm,
+                    value=str(step["value"]),
+                    element_index=step.get("element_index"),
+                    snapshot_id=step.get("snapshot_id"),
+                    text=step.get("text"),
+                    role=step.get("role"),
+                    window=step.get("window"),
+                    nth=int(step.get("nth", 0)),
+                )
+                if not res.get("ok"):
+                    raise RuntimeError(str(res.get("error") or "set_value failed"))
+                el = res["element"]
+                ver = "verified" if res.get("verified") else ("password" if res.get("password") else "unverified")
+                log.append(f"{idx + 1}. set_value ({ver}) on #{el['id']} {el['role']} {el['name']!r}")
+            elif action == "focus_window":
+                win_name = str(step.get("window") or "")
+                if not win_name:
+                    raise ValueError("focus_window requires `window`")
+                res = focus_window(vm, win_name)
+                if not res.get("ok"):
+                    raise RuntimeError(str(res.get("error") or f"could not focus window {win_name!r}"))
+                w = res.get("window") or {}
+                log.append(f"{idx + 1}. focused window {w.get('name', win_name)!r}")
+            elif action == "move":
                 px, py, note = resolve_target(
                     vm,
                     x=step.get("x"),
@@ -202,15 +305,10 @@ def run_batch(
                     text=step.get("text"),
                     role=step.get("role"),
                     nth=int(step.get("nth", 0)),
+                    element_index=step.get("element_index"),
+                    snapshot_id=step.get("snapshot_id"),
+                    window=step.get("window"),
                 )
-                button = str(step.get("button", "left"))
-                double = bool(step.get("double", False))
-                if recording:
-                    record_action(vm, capture_image(vm), caption=f"click {step.get('text') or f'{int(px)},{int(py)}'}", cursor=(px, py), clicked=True)
-                pointer(vm, px, py, [button] * (2 if double else 1))
-                log.append(f"{idx + 1}. clicked {note}")
-            elif action == "move":
-                px, py, note = resolve_target(vm, x=step.get("x"), y=step.get("y"), text=step.get("text"))
                 pointer(vm, px, py)
                 if recording:
                     record_action(vm, capture_image(vm), caption=f"hover {step.get('text') or f'{int(px)},{int(py)}'}", cursor=(px, py), clicked=False)
@@ -254,10 +352,16 @@ def run_batch(
                 target = step.get("text") or step.get("texts")
                 if not target:
                     raise ValueError("wait_for requires `text` or `texts`")
-                el = wait_for_element(vm, target, role=step.get("role"), timeout=float(step.get("timeout", 30)))
+                el = wait_for_element(
+                    vm,
+                    target,
+                    role=step.get("role"),
+                    window=step.get("window"),
+                    timeout=float(step.get("timeout", 30)),
+                )
                 if not el:
                     raise TimeoutError(f"{target!r} did not appear within {step.get('timeout', 30)}s")
-                log.append(f"{idx + 1}. found {el['role']} {el['name']!r} at {el['x']},{el['y']}")
+                log.append(f"{idx + 1}. found #{el['id']} {el['role']} {el['name']!r} at {el['x']},{el['y']}")
             elif action == "wait_change":
                 mode = str(step.get("mode", "change"))
                 ok, _ = wait_screen_change(

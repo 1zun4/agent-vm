@@ -57,14 +57,91 @@ def test_parse_ui_lines_and_multi_target_matching() -> None:
     )
     els = ui.parse_ui_lines(raw)
     assert len(els) == 3
-    assert ui.match_element(els, "Missing|Continue") == {
-        "x": 300,
-        "y": 400,
-        "role": "push button",
-        "name": "Continue",
-    }
+    hit = ui.match_element(els, "Missing|Continue")
+    assert hit is not None
+    assert hit["x"] == 300 and hit["y"] == 400 and hit["role"] == "push button" and hit["name"] == "Continue"
     assert ui.match_element(els, "launch", role="button")["x"] == 100  # type: ignore[index]
     assert ui.match_element(els, "nonexistent") is None
+
+
+def test_snapshot_formatting_interactive_and_staleness() -> None:
+    """Verify interactive_only filtering preserves indices and rejects stale snapshot_ids.
+
+    @agent gemini-4-neon
+    """
+    vm = core.Vm("snap-test")
+    vm.state = {"os": "windows"}
+    payload = {
+        "ok": True,
+        "windows": [{"name": "Calculator", "x": 100, "y": 50, "w": 320, "h": 500, "focused": True, "pid": 42}],
+        "elements": [
+            {"id": 1, "x": 150, "y": 100, "w": 80, "h": 20, "role": "text", "name": "Static label", "window": "Calculator", "actions": [], "editable": False},
+            {"id": 2, "x": 160, "y": 200, "w": 60, "h": 40, "role": "button", "name": "Seven", "window": "Calculator", "actions": ["invoke"], "editable": False},
+            {"id": 3, "x": 200, "y": 140, "w": 180, "h": 30, "role": "edit", "name": "Search", "window": "Calculator", "value": "hello", "actions": ["set_value"], "editable": True},
+        ],
+    }
+    with mock.patch("agent_vm.ui._windows_rpc", return_value=payload):
+        snap = ui.snapshot_ui(vm, window="Calculator")
+
+    compact = ui.format_snapshot(snap, window="Calculator", interactive_only=True)
+    assert f"snapshot {snap.snapshot_id}" in compact
+    assert "Static label" not in compact
+    assert "#2 160,200 button Seven [invoke]" in compact
+    assert "#3 200,140 edit Search = 'hello' [set_value]" in compact
+
+    full = ui.format_snapshot(snap, window="Calculator", interactive_only=False)
+    assert "#1 150,100 text Static label" in full
+    assert "#2 160,200 button Seven [invoke]" in full
+
+    # Cached lookup succeeds with matching snapshot_id and fails on stale snapshot_id
+    assert ui.get_cached_element(vm, 2, snapshot_id=snap.snapshot_id)["name"] == "Seven"
+    with pytest.raises(ValueError, match="stale snapshot_id"):
+        ui.get_cached_element(vm, 2, snapshot_id="s-old")
+
+    ui.clear_snapshot(vm.name)
+    with pytest.raises(ValueError, match="no cached UI snapshot"):
+        ui.get_cached_element(vm, 2)
+
+
+def test_semantic_actions_and_set_value() -> None:
+    """Verify perform_action and set_element_value route cleanly with readback status.
+
+    @agent gemini-4-neon
+    """
+    vm = core.Vm("sem-test")
+    vm.state = {"os": "linux"}
+    tree_payload = {
+        "ok": True,
+        "windows": [{"name": "Notes", "app": "mousepad", "x": 10, "y": 20, "w": 500, "h": 400, "focused": True, "pid": 9}],
+        "elements": [
+            {"id": 7, "x": 50, "y": 60, "w": 80, "h": 30, "role": "push button", "name": "Save", "window": "Notes", "actions": ["click"], "editable": False},
+            {"id": 8, "x": 120, "y": 140, "w": 300, "h": 200, "role": "text", "name": "Editor", "window": "Notes", "actions": ["set_value"], "editable": True},
+        ],
+    }
+    with mock.patch("agent_vm.ui._linux_rpc", side_effect=[tree_payload, {"ok": True, "action": "click"}]) as rpc_mock:
+        res = ui.perform_action(vm, text="Save", window="Notes")
+        assert res["ok"] is True and res["action"] == "click"
+        assert rpc_mock.call_args_list[1].args[1] == {"op": "invoke", "id": 7, "action": ""}
+
+    with mock.patch("agent_vm.ui._linux_rpc", return_value={"ok": True, "verified": True, "password": False, "value": "Grüß Gott!"}):
+        snap = ui.UI_SNAPSHOTS[vm.name]
+        res2 = ui.set_element_value(vm, "Grüß Gott!", element_index=8, snapshot_id=snap.snapshot_id)
+        assert res2["ok"] is True and res2["verified"] is True and res2["value"] == "Grüß Gott!"
+    ui.clear_snapshot(vm.name)
+
+
+def test_doctor_json_schema() -> None:
+    """Verify structured doctor_data and doctor_report(as_json=True) output valid JSON with expected keys.
+
+    @agent gemini-4-neon
+    """
+    ok, raw = setup.doctor_report(as_json=True)
+    data = json.loads(raw)
+    assert isinstance(ok, bool)
+    assert data["ok"] == ok
+    for key in ("kvm", "runtime", "gpu", "storage", "capacity", "ffmpeg", "goldens", "snapshots", "blockers"):
+        assert key in data
+    assert set(data["goldens"].keys()) == set(core.OS_SPECS.keys())
 
 
 def test_encode_image_jpeg_png_crop_and_diff() -> None:
@@ -150,6 +227,17 @@ def test_cli_parser_verbs() -> None:
     """
     parser = cli.build_parser()
     assert parser.parse_args(["doctor"]).verb == "doctor"
+    assert parser.parse_args(["doctor", "--json"]).json is True
+    assert parser.parse_args(["windows", "w1"]).verb == "windows"
+    assert parser.parse_args(["focus", "w1", "Calculator"]).window == "Calculator"
+    ns_act = parser.parse_args(["action", "w1", "--index", "5", "--snapshot", "s1", "--verb", "invoke"])
+    assert ns_act.index == 5 and ns_act.snapshot == "s1" and ns_act.verb == "invoke"
+    ns_sv = parser.parse_args(["set-value", "w1", "Grüß Gott", "--text", "Search", "--window", "App"])
+    assert ns_sv.value == "Grüß Gott" and ns_sv.text == "Search" and ns_sv.window == "App"
+    ns_ui = parser.parse_args(["ui", "w1", "--window", "Calc", "--all"])
+    assert ns_ui.window == "Calc" and ns_ui.all is True
+    ns_ss = parser.parse_args(["screenshot", "w1", "out.png", "--window", "Calc", "--focus"])
+    assert ns_ss.window == "Calc" and ns_ss.focus is True
     ns = parser.parse_args(["up", "w1", "--os", "windows", "--from", "base-1", "--keep"])
     assert ns.from_snapshot == "base-1"
     assert ns.keep is True
@@ -186,3 +274,31 @@ def test_run_batch_stops_on_error() -> None:
                 ],
                 delay=0,
             )
+
+    with (
+        mock.patch("agent_vm.input.focus_window", return_value={"ok": True, "window": {"name": "Notes"}}) as fw_mock,
+        mock.patch(
+            "agent_vm.input.set_element_value",
+            return_value={"ok": True, "verified": True, "element": {"id": 3, "role": "edit", "name": "Body"}},
+        ) as sv_mock,
+        mock.patch(
+            "agent_vm.input.perform_action",
+            return_value={"ok": True, "action": "invoke", "element": {"id": 4, "role": "button", "name": "Save"}},
+        ) as pa_mock,
+    ):
+        log2 = vm_input.run_batch(
+            vm,
+            [
+                {"action": "focus_window", "window": "Notes"},
+                {"action": "set_value", "text": "Body", "value": "äöü"},
+                {"action": "click", "text": "Save", "semantic": True},
+            ],
+            delay=0,
+        )
+        assert len(log2) == 3
+        assert "focused window 'Notes'" in log2[0]
+        assert "set_value (verified)" in log2[1]
+        assert "invoked (invoke)" in log2[2]
+        fw_mock.assert_called_once()
+        sv_mock.assert_called_once()
+        pa_mock.assert_called_once()

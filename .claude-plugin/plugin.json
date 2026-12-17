@@ -1,7 +1,7 @@
 {
   "name": "agent-vm",
   "description": "Fast, disposable Windows 11, Ubuntu Desktop, and macOS VMs that coding agents drive live via MCP and CLI.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": {
     "name": "Izuna",
     "url": "https://github.com/1zun4"

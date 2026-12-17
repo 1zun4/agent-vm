@@ -1,0 +1,18 @@
+{
+  "date": "2026-12-17",
+  "change": "feat: semantic actions, verified set_value, compact indexed UI snapshots, window scoping, observation controls, doctor JSON, and Codex plugin",
+  "tool": "antigravity",
+  "models": [
+    {
+      "model": "gemini-4-neon",
+      "provider": "google",
+      "tokens": {
+        "input": 250281,
+        "cachedInput": 5590290,
+        "cacheWrite": 0,
+        "output": 88977
+      },
+      "usd": 2.69
+    }
+  ]
+}

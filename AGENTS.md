@@ -16,6 +16,10 @@ tests/           pytest unit tests
 docs/media/      Recorded Windows, Linux, and macOS demo GIFs
 ```
 
+## Design references
+
+- [`agent-sh/computer-use-linux`](https://github.com/agent-sh/computer-use-linux) is anchored as an ongoing design/idea reference for accessibility contracts (`snapshot_id` staleness checks, compact `interactive_only` trees, semantic `perform_action` and readback-verified `set_value`, window-scoped observation, per-action `screenshot`/`include_ui` controls, structured `doctor --json`, and Codex/Claude plugin manifests). Keep `agent-vm` dependency-free from host Wayland/X11 compositor plumbing and adapt ideas cleanly across Windows UIA, Linux AT-SPI, and macOS AX/CoreGraphics.
+
 ## Checks
 
 ```sh

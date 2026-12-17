@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "agent-vm": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/1zun4/agent-vm", "agent-vm-mcp"],
+      "env_vars": [
+        "AGENT_VM_HOME",
+        "AGENT_VM_RUNTIME",
+        "LOCAL_CI_VM_HOME"
+      ]
+    }
+  }
+}

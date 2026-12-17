@@ -19,12 +19,22 @@ from .screen import (
     PeriodicShotRecorder,
     RecordedFrame,
     capture_image,
+    encode_image,
     export_gif,
     save_shot,
     screendump,
     wait_screen_change,
 )
-from .ui import ui_elements, wait_for_element
+from .ui import (
+    find_window_bounds,
+    focus_window,
+    format_snapshot,
+    list_windows,
+    perform_action,
+    set_element_value,
+    snapshot_ui,
+    wait_for_element,
+)
 
 
 def _after(vm: core.Vm, args: argparse.Namespace, label: str) -> None:
@@ -38,12 +48,12 @@ def _after(vm: core.Vm, args: argparse.Namespace, label: str) -> None:
         print(f"screenshot {path} {w}x{h}", flush=True)
 
 
-def _cmd_doctor(_: argparse.Namespace) -> int:
-    """Run host readiness checks.
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    """Run host readiness checks (text or structured JSON).
 
     @agent gemini-4-neon
     """
-    ok, report = setup.doctor_report()
+    ok, report = setup.doctor_report(as_json=args.json)
     print(report)
     return 0 if ok else 1
 
@@ -178,23 +188,87 @@ def _cmd_cp(args: argparse.Namespace) -> int:
 
 
 def _cmd_screenshot(args: argparse.Namespace) -> int:
-    """Save a screenshot of a VM to disk.
+    """Save a screenshot of a VM (or a single window) to disk.
 
     @agent gemini-4-neon
     """
     vm = core.need_vm(args.name)
+    if args.window:
+        win = find_window_bounds(vm, args.window, focus=args.focus)
+        crop = (int(win["x"]), int(win["y"]), int(win["w"]), int(win["h"]))
+        img = capture_image(vm)
+        fmt = Path(args.file).suffix.lstrip(".") or "png"
+        raw, _, (width, height) = encode_image(img, fmt=fmt, crop=crop)
+        out = Path(args.file)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(raw)
+        print(f"{args.file} {width}x{height} window={win['name']!r} origin={crop[0]},{crop[1]}")
+        return 0
     width, height = screendump(vm, args.file)
     print(f"{args.file} {width}x{height}")
     return 0
 
 
-def _cmd_click(args: argparse.Namespace) -> int:
-    """Click a screen coordinate or named UI element.
+def _cmd_windows(args: argparse.Namespace) -> int:
+    """List visible top-level windows in the guest.
 
     @agent gemini-4-neon
     """
     vm = core.need_vm(args.name)
-    px, py, note = resolve_target(vm, args.x, args.y, args.text, args.role, args.nth)
+    for w in list_windows(vm):
+        star = "*" if w.get("focused") else " "
+        print(f"{star} {w['x']:4},{w['y']:4} {w['w']:4}x{w['h']:<4}  {w['name']}")
+    return 0
+
+
+def _cmd_focus(args: argparse.Namespace) -> int:
+    """Raise and focus a visible window matching a title substring.
+
+    @agent gemini-4-neon
+    """
+    vm = core.need_vm(args.name)
+    res = focus_window(vm, args.window)
+    if not res.get("ok"):
+        core.die(str(res.get("error") or f"could not focus window {args.window!r}"))
+    w = res.get("window") or {}
+    print(f"focused {w.get('name', args.window)!r} ({w.get('x', 0)},{w.get('y', 0)} {w.get('w', 0)}x{w.get('h', 0)})")
+    _after(vm, args, "focus")
+    return 0
+
+
+def _cmd_click(args: argparse.Namespace) -> int:
+    """Click a screen coordinate, `#index`, or named UI element (or invoke semantically).
+
+    @agent gemini-4-neon
+    """
+    vm = core.need_vm(args.name)
+    if args.semantic and args.button == "left" and not args.double and (args.index is not None or args.text):
+        res = perform_action(
+            vm,
+            element_index=args.index,
+            snapshot_id=args.snapshot,
+            text=args.text,
+            role=args.role,
+            window=args.window,
+            nth=args.nth,
+        )
+        if not res.get("ok"):
+            core.die(str(res.get("error") or "semantic click failed"))
+        el = res["element"]
+        print(f"invoked ({res.get('action')}) #{el['id']} {el['role']} {el['name']!r}")
+        _after(vm, args, "click")
+        return 0
+    px, py, note = resolve_target(
+        vm,
+        args.x,
+        args.y,
+        args.text,
+        args.role,
+        args.nth,
+        element_index=args.index,
+        snapshot_id=args.snapshot,
+        window=args.window,
+    )
     print(note)
     pointer(vm, px, py, [args.button] * (2 if args.double else 1))
     _after(vm, args, "click")
@@ -202,27 +276,84 @@ def _cmd_click(args: argparse.Namespace) -> int:
 
 
 def _cmd_move(args: argparse.Namespace) -> int:
-    """Move the mouse pointer to a coordinate or UI element.
+    """Move the mouse pointer to a coordinate, `#index`, or UI element.
 
     @agent gemini-4-neon
     """
     vm = core.need_vm(args.name)
-    px, py, note = resolve_target(vm, args.x, args.y, args.text, args.role, args.nth)
+    px, py, note = resolve_target(
+        vm,
+        args.x,
+        args.y,
+        args.text,
+        args.role,
+        args.nth,
+        element_index=args.index,
+        snapshot_id=args.snapshot,
+        window=args.window,
+    )
     print(note)
     pointer(vm, px, py)
     _after(vm, args, "move")
     return 0
 
 
-def _cmd_ui(args: argparse.Namespace) -> int:
-    """List visible accessibility elements in the guest.
+def _cmd_action(args: argparse.Namespace) -> int:
+    """Invoke a semantic accessibility action on a control.
 
     @agent gemini-4-neon
     """
     vm = core.need_vm(args.name)
-    for el in ui_elements(vm):
-        if (not args.text or args.text.lower() in el["name"].lower()) and (not args.role or el["role"] == args.role.lower()):
-            print(f"{el['x']:5} {el['y']:5}  {el['role']:14} {el['name']}")
+    res = perform_action(
+        vm,
+        element_index=args.index,
+        snapshot_id=args.snapshot,
+        text=args.text,
+        role=args.role,
+        window=args.window,
+        nth=args.nth,
+        action=args.verb,
+    )
+    if not res.get("ok"):
+        core.die(str(res.get("error") or "action failed"))
+    el = res["element"]
+    print(f"action {res.get('action')!r} on #{el['id']} {el['role']} {el['name']!r}")
+    _after(vm, args, "action")
+    return 0
+
+
+def _cmd_set_value(args: argparse.Namespace) -> int:
+    """Write arbitrary Unicode text or value directly to an editable control.
+
+    @agent gemini-4-neon
+    """
+    vm = core.need_vm(args.name)
+    res = set_element_value(
+        vm,
+        value=args.value,
+        element_index=args.index,
+        snapshot_id=args.snapshot,
+        text=args.text,
+        role=args.role,
+        window=args.window,
+        nth=args.nth,
+    )
+    if not res.get("ok"):
+        core.die(str(res.get("error") or "set-value failed"))
+    el = res["element"]
+    print(f"set_value on #{el['id']} {el['role']} {el['name'] or '(unnamed)'!r} verified={str(bool(res.get('verified'))).lower()}")
+    _after(vm, args, "set-value")
+    return 0
+
+
+def _cmd_ui(args: argparse.Namespace) -> int:
+    """List visible accessibility elements with `#index` handles in the guest.
+
+    @agent gemini-4-neon
+    """
+    vm = core.need_vm(args.name)
+    snap = snapshot_ui(vm, window=args.window)
+    print(format_snapshot(snap, text=args.text, role=args.role, window=args.window, interactive_only=not args.all))
     return 0
 
 
@@ -241,9 +372,9 @@ def _cmd_wait(args: argparse.Namespace) -> int:
         return 0
     if not args.text:
         core.die("pass TEXT to wait for, or `--mode change|stable`")
-    el = wait_for_element(vm, args.text, role=args.role, timeout=args.timeout)
+    el = wait_for_element(vm, args.text, role=args.role, window=args.window, timeout=args.timeout)
     if el:
-        print(f"{el['role']} {el['name']!r} at {el['x']},{el['y']}")
+        print(f"#{el['id']} {el['role']} {el['name']!r} at {el['x']},{el['y']}")
         _after(vm, args, "wait")
         return 0
     save_shot(vm, "wait-timeout")
@@ -414,7 +545,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="verb", required=True)
 
-    sub.add_parser("doctor", help="check KVM, runtime, GPU, CoW storage, and golden images").set_defaults(handler=_cmd_doctor)
+    p = sub.add_parser("doctor", help="check KVM, runtime, GPU, CoW storage, and golden images")
+    p.add_argument("--json", action="store_true", help="emit machine-readable JSON diagnostics")
+    p.set_defaults(handler=_cmd_doctor)
     sub.add_parser("mcp", help="run the persistent stdio MCP server").set_defaults(handler=_cmd_mcp)
     sub.add_parser("list", help="list golden images, snapshots, and VMs").set_defaults(handler=_cmd_list)
 
@@ -478,10 +611,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("dest")
     p.set_defaults(handler=_cmd_cp)
 
-    p = sub.add_parser("screenshot", help="capture VM display to PNG or JPEG")
+    p = sub.add_parser("screenshot", help="capture VM display (or a single window) to PNG or JPEG")
     p.add_argument("name")
     p.add_argument("file")
+    p.add_argument("--window", help="crop screenshot to the window matching this substring")
+    p.add_argument("--focus", action="store_true", help="with --window: raise and focus the window before capturing")
     p.set_defaults(handler=_cmd_screenshot)
+
+    p = sub.add_parser("windows", help="list visible top-level windows with bounds and focus state")
+    p.add_argument("name")
+    p.set_defaults(handler=_cmd_windows)
 
     acting = argparse.ArgumentParser(add_help=False)
     acting.add_argument("--no-shot", action="store_true", help="skip post-action screenshot")
@@ -489,28 +628,50 @@ def build_parser() -> argparse.ArgumentParser:
     finding = argparse.ArgumentParser(add_help=False)
     finding.add_argument("--text", help="match UI element by name (supports `a|b` OR targets)")
     finding.add_argument("--role", help="filter by role, e.g. button")
+    finding.add_argument("--window", help="scope element lookup to windows matching this substring")
     finding.add_argument("--nth", type=int, default=0, help="match index from 0")
+    finding.add_argument("--index", type=int, help="target `#index` from the latest `ui` snapshot")
+    finding.add_argument("--snapshot", help="require matching snapshot_id when using --index")
+
+    p = sub.add_parser("focus", parents=[acting], help="raise and focus a visible window by title substring")
+    p.add_argument("name")
+    p.add_argument("window")
+    p.set_defaults(handler=_cmd_focus)
 
     for verb, handler in (("click", _cmd_click), ("move", _cmd_move)):
-        p = sub.add_parser(verb, parents=[acting, finding], help=f"{verb} at screen pixels or named UI element")
+        p = sub.add_parser(verb, parents=[acting, finding], help=f"{verb} at screen pixels, #index, or named UI element")
         p.add_argument("name")
         p.add_argument("x", type=float, nargs="?")
         p.add_argument("y", type=float, nargs="?")
         if verb == "click":
             p.add_argument("--button", default="left", choices=["left", "right", "middle"])
             p.add_argument("--double", action="store_true")
+            p.add_argument("--semantic", action="store_true", help="invoke accessibility action directly instead of pointer click")
         p.set_defaults(handler=handler)
 
-    p = sub.add_parser("ui", help="list visible accessibility elements")
+    p = sub.add_parser("action", parents=[acting, finding], help="invoke a semantic accessibility action (Windows UIA / Linux AT-SPI)")
+    p.add_argument("name")
+    p.add_argument("--verb", help="specific action name (invoke, toggle, select, expand, click, press, activate, focus)")
+    p.set_defaults(handler=_cmd_action)
+
+    p = sub.add_parser("set-value", parents=[acting, finding], help="write Unicode text or numeric value directly into an editable control")
+    p.add_argument("name")
+    p.add_argument("value")
+    p.set_defaults(handler=_cmd_set_value)
+
+    p = sub.add_parser("ui", help="list visible accessibility elements with #index handles")
     p.add_argument("name")
     p.add_argument("--text")
     p.add_argument("--role")
+    p.add_argument("--window", help="scope tree to windows matching this substring")
+    p.add_argument("--all", action="store_true", help="include non-interactive static labels as well")
     p.set_defaults(handler=_cmd_ui)
 
     p = sub.add_parser("wait", parents=[acting], help="wait for a UI element or visual screen change/stability")
     p.add_argument("name")
     p.add_argument("text", nargs="?")
     p.add_argument("--role")
+    p.add_argument("--window", help="scope wait to windows matching this substring")
     p.add_argument("--mode", choices=["element", "change", "stable"], default="element")
     p.add_argument("--stable-for", type=float, default=1.5)
     p.add_argument("--timeout", type=float, default=60.0)
