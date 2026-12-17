@@ -1,0 +1,1283 @@
+"""VM lifecycle, QMP/QGA/SSH channels, snapshots, file transfer, and image building."""
+
+from __future__ import annotations
+
+import base64
+import fcntl
+import json
+import os
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Self
+
+OS_SPECS: dict[str, dict[str, Any]] = {
+    "windows": {
+        "image": "docker.io/dockurr/windows",
+        "ports": {"web": 8006, "vnc": 5900, "rdp": 3389, "ssh": 22},
+        "env": {
+            "VERSION": "11",
+            "USERNAME": "ci",
+            "PASSWORD": "ci",
+            "LANGUAGE": "en-US",
+            "USER_PORTS": "3389,22",
+        },
+        "ram": "8G",
+        "cpus": "4",
+        "disk": "64G",
+    },
+    "linux": {
+        "image": "docker.io/qemux/qemu",
+        "ports": {"web": 8006, "vnc": 5900, "ssh": 22},
+        "env": {"DISK_FMT": "qcow2", "USER_PORTS": "22"},
+        "ram": "8G",
+        "cpus": "4",
+        "disk": "40G",
+    },
+    "macos": {
+        "image": "docker.io/dockurr/macos",
+        "ports": {"web": 8006, "vnc": 5900, "ssh": 22},
+        "env": {"VERSION": "14"},
+        "ram": "8G",
+        "cpus": "4",
+        "disk": "64G",
+    },
+}
+
+UBUNTU_IMAGE = "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
+
+LINUX_SESSION = (
+    "sudo -u ci env DISPLAY=:0 XAUTHORITY=/home/ci/.Xauthority HOME=/home/ci "
+    "XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"
+)
+
+LINUX_USER_DATA = """\
+#cloud-config
+hostname: ci-linux
+users:
+  - name: ci
+    groups: [sudo, video, render, audio]
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    shell: /bin/bash
+    lock_passwd: false
+    plain_text_passwd: ci
+    ssh_authorized_keys: [{key}]
+package_update: true
+packages: [xubuntu-core, lightdm, qemu-guest-agent, openssh-server, mesa-utils, vulkan-tools, xdotool, python3-pyatspi, at-spi2-core]
+write_files:
+  - path: /usr/local/bin/ci-ui
+    permissions: "0755"
+    content: |
+      #!/usr/bin/python3
+      import pyatspi
+      def walk(node, depth):
+          if depth > 60:
+              return
+          for child in node:
+              if child is None:
+                  continue
+              try:
+                  if child.getState().contains(pyatspi.STATE_SHOWING) and child.name:
+                      e = child.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+                      if e.width > 0 and e.height > 0:
+                          print(f"{e.x + e.width // 2}\\t{e.y + e.height // 2}\\t{child.getRoleName()}\\t{child.name}")
+              except Exception:
+                  pass
+              walk(child, depth + 1)
+      walk(pyatspi.Registry.getDesktop(0), 0)
+  - path: /etc/environment.d/90-ci-a11y.conf
+    content: |
+      GTK_A11Y=atspi
+      NO_AT_BRIDGE=0
+      WEBKIT_A11Y_ENABLE=1
+  - path: /etc/lightdm/lightdm.conf.d/50-ci.conf
+    content: |
+      [Seat:*]
+      autologin-user=ci
+      autologin-session=xubuntu
+  - path: /etc/xdg/autostart/ci-no-blank.desktop
+    content: |
+      [Desktop Entry]
+      Type=Application
+      Name=No blanking
+      Exec=sh -c "xset s off -dpms; xfconf-query -c xfce4-screensaver -p /saver/enabled -n -t bool -s false"
+mounts:
+  - [shared, /mnt/shared, 9p, "trans=virtio,version=9p2000.L,nofail,x-systemd.automount", "0", "0"]
+runcmd:
+  - [systemctl, enable, qemu-guest-agent]
+  - [systemctl, set-default, graphical.target]
+  - [mkdir, -p, /mnt/shared]
+  - [touch, /etc/cloud/cloud-init.disabled]
+  - [touch, /var/lib/ci-ready]
+power_state: {mode: reboot}
+"""
+
+WINDOWS_INSTALL_BASE = r"""@echo off
+msiexec /i C:\OEM\qemu-ga-x86_64.msi /qn /norestart
+msiexec /i C:\OEM\openssh-win64.msi /qn /norestart
+powershell -NoProfile -Command "Set-NetFirewallProfile -All -NotifyOnListen False"
+reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock /v AllowDevelopmentWithoutDevLicense /t REG_DWORD /d 1 /f
+copy /y C:\OEM\authorized_keys C:\ProgramData\ssh\administrators_authorized_keys
+icacls C:\ProgramData\ssh\administrators_authorized_keys /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F"
+netsh advfirewall firewall add rule name=sshd dir=in action=allow protocol=TCP localport=22
+sc config sshd start= auto
+net start sshd
+powercfg /change monitor-timeout-ac 0
+powercfg /change standby-timeout-ac 0
+"""
+
+WINDOWS_INSTALL_DEV_EXTRAS = r"""msiexec /i C:\OEM\temurin25.msi /qn ADDLOCAL=FeatureMain,FeatureEnvironment,FeatureJavaHome
+C:\OEM\git-64-bit.exe /VERYSILENT /NORESTART /NOCANCEL /SP- /SUPPRESSMSGBOXES
+C:\OEM\vc_redist.x64.exe /install /quiet /norestart
+if exist C:\OEM\mesa\systemwidedeploy.cmd (
+    pushd C:\OEM\mesa
+    call systemwidedeploy.cmd 1
+    popd
+    setx /M GALLIUM_DRIVER llvmpipe
+)
+"""
+
+
+def home_dir() -> Path:
+    """Return the root data directory for golden images, snapshots, runs, and caches.
+
+    @agent gemini-4-neon
+    """
+    env = os.environ.get("AGENT_VM_HOME") or os.environ.get("LOCAL_CI_VM_HOME")
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".local" / "share" / "agent-vm"
+
+
+def cache_dir() -> Path:
+    """Return the download cache directory.
+
+    @agent gemini-4-neon
+    """
+    return home_dir() / "cache"
+
+
+def golden_dir() -> Path:
+    """Return the golden images directory.
+
+    @agent gemini-4-neon
+    """
+    return home_dir() / "golden"
+
+
+def snapshots_dir() -> Path:
+    """Return the VM disk snapshots directory.
+
+    @agent gemini-4-neon
+    """
+    return home_dir() / "snapshots"
+
+
+def runs_dir() -> Path:
+    """Return the active/kept VM runs directory.
+
+    @agent gemini-4-neon
+    """
+    return home_dir() / "runs"
+
+
+def shots_dir() -> Path:
+    """Return the screenshot and recording output directory.
+
+    @agent gemini-4-neon
+    """
+    return home_dir() / "shots"
+
+
+def runtime_bin() -> str:
+    """Resolve the container runtime executable (podman preferred, fallback docker).
+
+    @agent gemini-4-neon
+    """
+    override = os.environ.get("AGENT_VM_RUNTIME")
+    if override:
+        return override
+    return shutil.which("podman") or shutil.which("docker") or "podman"
+
+
+def has_dri_gpu() -> bool:
+    """Check whether a usable DRM render node exists for Linux VM virgl/Venus acceleration.
+
+    @agent gemini-4-neon
+    """
+    dri = Path("/dev/dri")
+    if not dri.is_dir():
+        return False
+    for node in sorted(dri.glob("renderD*")):
+        if os.access(node, os.R_OK | os.W_OK):
+            return True
+    return False
+
+
+def run_runtime(*args: str, check: bool = False, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+    """Execute a container runtime command.
+
+    @agent gemini-4-neon
+    """
+    return subprocess.run([runtime_bin(), *args], check=check, **kwargs)
+
+
+def die(message: str) -> None:
+    """Exit with a formatted agent-vm error message.
+
+    @agent gemini-4-neon
+    """
+    sys.exit(f"agent-vm: {message}")
+
+
+def free_port() -> int:
+    """Allocate an ephemeral localhost TCP port.
+
+    @agent gemini-4-neon
+    """
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def nocow_dir(path: Path) -> Path:
+    """Create a directory and best-effort mark it NOCOW on btrfs to avoid VM disk fragmentation.
+
+    @agent gemini-4-neon
+    """
+    path.mkdir(parents=True, exist_ok=True)
+    if shutil.which("chattr"):
+        subprocess.run(["chattr", "+C", str(path)], check=False, stderr=subprocess.DEVNULL)
+    return path
+
+
+def clone_dir(src: Path, dst: Path) -> bool:
+    """Clone a VM storage directory using instant CoW reflinks when supported, falling back to sparse copy.
+
+    Returns True if reflink CoW was used, False if a fallback copy was performed.
+
+    @agent gemini-4-neon
+    """
+    shutil.rmtree(dst, ignore_errors=True)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fast = subprocess.run(
+        ["cp", "-a", "--reflink=always", str(src), str(dst)],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if fast.returncode == 0:
+        return True
+    shutil.rmtree(dst, ignore_errors=True)
+    subprocess.run(["cp", "-a", "--reflink=auto", "--sparse=always", str(src), str(dst)], check=True)
+    return False
+
+
+def ssh_key() -> Path:
+    """Return the path to the generated ed25519 VM SSH private key, creating it if absent.
+
+    @agent gemini-4-neon
+    """
+    key = home_dir() / "id_ed25519"
+    if not key.exists():
+        home_dir().mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "agent-vm", "-f", str(key)],
+            check=True,
+        )
+    return key
+
+
+def download(url: str, dest: Path) -> Path:
+    """Download a file atomically with retries if not already cached.
+
+    @agent gemini-4-neon
+    """
+    if dest.exists():
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    subprocess.run(["curl", "-fL", "--retry", "3", "-o", str(part), url], check=True)
+    os.replace(part, dest)
+    return dest
+
+
+class Vm:
+    """Represents a named VM instance and its on-disk runtime state.
+
+    @agent gemini-4-neon
+    """
+
+    def __init__(self, name: str):
+        self.name = name
+        self.dir = runs_dir() / name
+        self.container = f"vm-{name}"
+        state_path = self.dir / "state.json"
+        self.state: dict[str, Any] = json.loads(state_path.read_text()) if state_path.exists() else {}
+
+    @property
+    def os(self) -> str:
+        return str(self.state["os"])
+
+    @property
+    def shared_dir(self) -> Path:
+        return self.dir / "shared"
+
+    def save(self) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / "state.json").write_text(json.dumps(self.state, indent=2))
+
+    def running(self) -> bool:
+        out = run_runtime("inspect", "-f", "{{.State.Running}}", self.container, capture_output=True, text=True)
+        return out.stdout.strip() == "true"
+
+    def socket(self, kind: str) -> Path:
+        return self.dir / "ctl" / f"{kind}.sock"
+
+
+def start_vm(
+    vm: Vm,
+    image_os: str,
+    ram: str,
+    cpus: str,
+    disk: str,
+    ttl: float | None,
+    extra_env: dict[str, str] | None = None,
+    extra_args: list[str] | tuple[str, ...] = (),
+    gpu: bool | None = None,
+) -> None:
+    """Start the QEMU container for a VM inside the caller's process tree.
+
+    @agent gemini-4-neon
+    """
+    spec = OS_SPECS[image_os]
+    ports = {k: free_port() for k in spec["ports"]}
+    env = {
+        **spec["env"],
+        "RAM_SIZE": ram,
+        "CPU_CORES": cpus,
+        "DISK_SIZE": disk,
+        "QMP": "/ctl/qmp.sock",
+        **(extra_env or {}),
+    }
+    if image_os == "macos":
+        env["QMP"] = "unix:/ctl/qmp.sock,server=on,wait=off"
+    else:
+        env["QGA"] = "/ctl/qga.sock"
+
+    use_gpu = (has_dri_gpu() if gpu is None else gpu) if image_os == "linux" else False
+    if use_gpu:
+        env["GPU"] = "Y"
+
+    nocow_dir(vm.dir / "ctl")
+    vm.shared_dir.mkdir(exist_ok=True)
+    rt = runtime_bin()
+    options = [
+        "run",
+        "-d",
+        "--name",
+        vm.container,
+        "--device",
+        "/dev/kvm",
+        "--stop-timeout",
+        "120",
+        "--label",
+        f"agent-vm={vm.name}",
+        "-v",
+        f"{vm.dir / 'storage'}:/storage",
+        "-v",
+        f"{vm.dir / 'ctl'}:/ctl",
+        "-v",
+        f"{vm.shared_dir}:/shared",
+        "-e",
+        "NETWORK=user",
+    ]
+    if use_gpu:
+        options += ["--device", "/dev/dri"]
+    if ttl and Path(rt).name == "podman":
+        options += ["--timeout", str(int(ttl * 3600))]
+    for key, value in env.items():
+        options += ["-e", f"{key}={value}"]
+    for kind, port in ports.items():
+        options += ["-p", f"127.0.0.1:{port}:{spec['ports'][kind]}"]
+        if kind == "rdp":
+            options += ["-p", f"127.0.0.1:{port}:{spec['ports'][kind]}/udp"]
+    options += [*extra_args, spec["image"]]
+    run_runtime("rm", "-f", vm.container, capture_output=True)
+    started = run_runtime(*options, capture_output=True, text=True)
+    if started.returncode != 0:
+        detail = started.stderr.strip() or started.stdout.strip()
+        die(f"starting {vm.container} failed: {detail}")
+    vm.state.update({"os": image_os, "ports": ports, "ram": ram, "cpus": cpus, "disk": disk, "gpu": use_gpu})
+    vm.save()
+
+
+def connect_unix(path: Path, timeout: float = 30) -> socket.socket:
+    """Connect to a Unix domain socket with retry until timeout.
+
+    @agent gemini-4-neon
+    """
+    deadline = time.time() + timeout
+    while True:
+        s = socket.socket(socket.AF_UNIX)
+        try:
+            s.settimeout(timeout)
+            s.connect(str(path))
+            return s
+        except OSError:
+            s.close()
+            if time.time() > deadline:
+                raise
+            time.sleep(0.5)
+
+
+class Channel:
+    """JSON-line RPC channel over a QMP or QGA Unix socket.
+
+    @agent gemini-4-neon
+    """
+
+    def __init__(self, path: Path, timeout: float = 30):
+        self.sock = connect_unix(path, timeout)
+        self.buf = b""
+        self.lock: Any = None
+
+    def read(self) -> dict[str, Any]:
+        while b"\n" not in self.buf:
+            chunk = self.sock.recv(1 << 20)
+            if not chunk:
+                raise ConnectionError("socket closed")
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\n", 1)
+        return json.loads(line) if line.strip() else self.read()
+
+    def call(self, command: str, **arguments: Any) -> Any:
+        payload: dict[str, Any] = {"execute": command}
+        if arguments:
+            payload["arguments"] = arguments
+        self.sock.sendall(json.dumps(payload).encode() + b"\n")
+        while True:
+            reply = self.read()
+            if "error" in reply:
+                err = reply["error"]
+                desc = err.get("desc", err) if isinstance(err, dict) else err
+                raise RuntimeError(f"{command}: {desc}")
+            if "return" in reply:
+                return reply["return"]
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        finally:
+            if self.lock is not None:
+                self.lock.close()
+                self.lock = None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+def qmp(vm: Vm, timeout: float = 30) -> Channel:
+    """Open an exclusively locked QMP control channel to the VM.
+
+    @agent gemini-4-neon
+    """
+    lock = (vm.dir / "ctl" / "qmp.lock").open("w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        ch = Channel(vm.socket("qmp"), timeout=timeout)
+        ch.lock = lock
+        ch.read()
+        ch.call("qmp_capabilities")
+        return ch
+    except Exception:
+        lock.close()
+        raise
+
+
+def qga(vm: Vm, timeout: float = 30) -> Channel:
+    """Open an exclusively locked, synced QEMU Guest Agent channel to the VM.
+
+    @agent gemini-4-neon
+    """
+    lock = (vm.dir / "ctl" / "qga.lock").open("w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        ch = Channel(vm.socket("qga"), timeout=timeout)
+        ch.lock = lock
+        token = int(time.time_ns()) & 0x7FFFFFFF
+        ch.sock.sendall(
+            b"\xff" + json.dumps({"execute": "guest-sync-delimited", "arguments": {"id": token}}).encode() + b"\n"
+        )
+        while True:
+            data = ch.sock.recv(1 << 16)
+            if not data:
+                ch.close()
+                raise ConnectionError("guest agent closed")
+            ch.buf += data
+            after = ch.buf.rsplit(b"\xff", 1)[-1] if b"\xff" in ch.buf else b""
+            if b"\n" in after:
+                line, rest = after.split(b"\n", 1)
+                if json.loads(line).get("return") == token:
+                    ch.buf = rest
+                    return ch
+    except Exception:
+        lock.close()
+        raise
+
+
+def ssh_options() -> list[str]:
+    """Return non-interactive OpenSSH options using the agent-vm ed25519 key.
+
+    @agent gemini-4-neon
+    """
+    return [
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "LogLevel=ERROR",
+        "-o",
+        "ConnectTimeout=10",
+        "-i",
+        str(ssh_key()),
+    ]
+
+
+def ssh_cmd(vm: Vm) -> list[str]:
+    """Build the SSH command prefix for a VM.
+
+    @agent gemini-4-neon
+    """
+    return ["ssh", *ssh_options(), "-p", str(vm.state["ports"]["ssh"]), "ci@127.0.0.1"]
+
+
+def scp_cmd(vm: Vm) -> list[str]:
+    """Build the SCP command prefix for a VM.
+
+    @agent gemini-4-neon
+    """
+    return ["scp", *ssh_options(), "-P", str(vm.state["ports"]["ssh"])]
+
+
+def guest_ready(vm: Vm) -> bool:
+    """Probe whether the guest is ready to accept commands.
+
+    @agent gemini-4-neon
+    """
+    if vm.os == "macos":
+        return subprocess.run([*ssh_cmd(vm), "true"], check=False, capture_output=True).returncode == 0
+    try:
+        with qga(vm, timeout=5) as ch:
+            ch.call("guest-ping")
+        return True
+    except (OSError, RuntimeError, ConnectionError, ValueError):
+        return False
+
+
+def guest_file_exists(vm: Vm, path: str) -> bool:
+    """Check whether a file exists inside the guest over QGA.
+
+    @agent gemini-4-neon
+    """
+    try:
+        with qga(vm) as ch:
+            handle = ch.call("guest-file-open", path=path, mode="r")
+            ch.call("guest-file-close", handle=handle)
+        return True
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def desktop_ready(vm: Vm) -> bool:
+    """Check whether the logged-in graphical desktop session is active for normal VM boots.
+
+    @agent gemini-4-neon
+    """
+    if vm.os == "windows":
+        res = guest_exec(
+            vm,
+            "if (Get-Process -Name explorer -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }",
+            timeout=15,
+            stream=False,
+        )
+        return res == 0
+    if vm.os == "linux":
+        res = guest_exec(vm, "pgrep -u ci -x xfce4-session >/dev/null 2>&1", timeout=15, stream=False)
+        return res == 0
+    if vm.os == "macos":
+        res = guest_exec(vm, "pgrep -x Dock >/dev/null 2>&1 && pgrep -x Finder >/dev/null 2>&1", timeout=15, stream=False)
+        return res == 0
+    return True
+
+
+def wait_ready(vm: Vm, minutes: float, marker: str | None = None) -> None:
+    """Wait until the VM guest responds (and an optional marker file or desktop session is ready).
+
+    @agent gemini-4-neon
+    """
+    deadline = time.time() + minutes * 60
+    poll_interval = 2.0 if marker is None else 10.0
+    while time.time() < deadline:
+        if not vm.running():
+            die(f"{vm.container} stopped; see `{runtime_bin()} logs {vm.container}`")
+        if guest_ready(vm):
+            if marker is not None:
+                if guest_file_exists(vm, marker):
+                    return
+            elif desktop_ready(vm):
+                return
+        time.sleep(poll_interval)
+    die(f"guest not ready after {minutes} min")
+
+
+def write_guest(vm: Vm, path: str, data: bytes) -> None:
+    """Write raw bytes to a file path inside a QGA-enabled guest.
+
+    @agent gemini-4-neon
+    """
+    with qga(vm, timeout=30) as ch:
+        handle = ch.call("guest-file-open", path=path, mode="wb")
+        try:
+            for offset in range(0, max(len(data), 1), 1 << 20):
+                chunk = data[offset : offset + (1 << 20)]
+                if chunk:
+                    ch.call("guest-file-write", handle=handle, **{"buf-b64": base64.b64encode(chunk).decode()})
+        finally:
+            ch.call("guest-file-close", handle=handle)
+
+
+def read_guest(vm: Vm, path: str) -> bytes | None:
+    """Read a file from a QGA-enabled guest, returning None if unreadable or missing.
+
+    @agent gemini-4-neon
+    """
+    try:
+        with qga(vm, timeout=30) as ch:
+            handle = ch.call("guest-file-open", path=path, mode="rb")
+            data = bytearray()
+            try:
+                while True:
+                    part = ch.call("guest-file-read", handle=handle, count=1 << 20)
+                    data += base64.b64decode(part.get("buf-b64", ""))
+                    if part.get("eof"):
+                        break
+            finally:
+                ch.call("guest-file-close", handle=handle)
+        return bytes(data)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def guest_command(
+    vm: Vm,
+    command: str,
+    detach: bool = False,
+    user: str | None = None,
+    cwd: str | None = None,
+) -> tuple[str, list[str]]:
+    """Build the guest binary and argument vector for QGA execution.
+
+    @agent gemini-4-neon
+    """
+    if vm.os == "windows":
+        prefix = "$env:CI_HOME = 'C:\\Users\\ci'; "
+        if cwd:
+            prefix += f"Set-Location -LiteralPath '{cwd}'; "
+        return "powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", prefix + command]
+    if cwd:
+        command = f"cd {shlex.quote(cwd)} && {command}"
+    if detach:
+        command = f"{LINUX_SESSION} setsid -f sh -c {shlex.quote(command)} >/dev/null 2>&1"
+    elif user == "ci":
+        command = f"sudo -u ci env HOME=/home/ci sh -c {shlex.quote(command)}"
+    return "/bin/sh", ["-c", command]
+
+
+def guest_exec(
+    vm: Vm,
+    command: str,
+    timeout: float | None = None,
+    stream: bool = True,
+    detach: bool = False,
+    capture: bool = False,
+    user: str | None = None,
+    cwd: str | None = None,
+) -> int | tuple[int, str]:
+    """Execute a command in the guest via SSH (macOS) or QGA (Windows/Linux).
+
+    @agent gemini-4-neon
+    """
+    if vm.os == "macos":
+        if cwd:
+            command = f"cd {shlex.quote(cwd)} && {command}"
+        try:
+            done = subprocess.run([*ssh_cmd(vm), command], check=False, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            print(f"agent-vm: timed out after {timeout} s", file=sys.stderr)
+            return (124, "") if capture else 124
+        if capture:
+            combined = done.stdout + done.stderr
+            return done.returncode, combined.decode("utf-8", "replace")
+        if stream:
+            sys.stdout.buffer.write(done.stdout)
+            sys.stderr.buffer.write(done.stderr)
+        return done.returncode
+
+    path, args = guest_command(vm, command, detach=detach, user=user, cwd=cwd)
+    with qga(vm) as ch:
+        pid = ch.call("guest-exec", path=path, arg=args, **{"capture-output": True})["pid"]
+        deadline = time.time() + timeout if timeout else None
+        while True:
+            status = ch.call("guest-exec-status", pid=pid)
+            if status.get("exited"):
+                break
+            if deadline and time.time() > deadline:
+                if vm.os == "windows":
+                    ch.call("guest-exec", path="taskkill.exe", arg=["/PID", str(pid), "/T", "/F"])
+                else:
+                    ch.call("guest-exec", path="/bin/sh", arg=["-c", f"pkill -9 -P {pid}; kill -9 {pid}"])
+                print(f"agent-vm: timed out after {timeout} s; killed the command", file=sys.stderr)
+                return (124, f"timed out after {timeout} s") if capture else 124
+            time.sleep(0.25)
+
+    out = base64.b64decode(status.get("out-data", ""))
+    err = base64.b64decode(status.get("err-data", ""))
+    if capture:
+        combined = out + (b"\n" + err if out and err else err)
+        return int(status.get("exitcode", 1)), combined.decode("utf-8", "replace")
+    if stream:
+        sys.stdout.buffer.write(out)
+        sys.stderr.buffer.write(err)
+    return int(status.get("exitcode", 1))
+
+
+def desktop_exec(
+    vm: Vm,
+    command: str,
+    detach: bool = False,
+    timeout: float | None = None,
+    capture: bool = False,
+    cwd: str | None = None,
+) -> int | tuple[int, str]:
+    """Run a command as user `ci` inside the logged-in graphical desktop session.
+
+    @agent gemini-4-neon
+    """
+    if vm.os == "macos":
+        if cwd:
+            command = f"cd {shlex.quote(cwd)} && {command}"
+        if detach:
+            command = f"nohup sh -c {shlex.quote(command)} >/dev/null 2>&1 &"
+        return guest_exec(vm, command, timeout=timeout, capture=capture)
+
+    if vm.os != "windows":
+        if detach:
+            return guest_exec(vm, command, detach=True, cwd=cwd)
+        work = f"cd {shlex.quote(cwd)} && " if cwd else "cd ~ && "
+        session = f"{LINUX_SESSION} sh -c {shlex.quote(work + command)}"
+        return guest_exec(vm, session, timeout=timeout, capture=capture)
+
+    job = f"vm-{time.time_ns()}"
+    folder = f"C:\\ProgramData\\vm-desktop\\{job}"
+    guest_exec(vm, f"New-Item -ItemType Directory -Force '{folder}' | Out-Null", stream=False)
+    start_dir = f"Set-Location -LiteralPath '{cwd}'" if cwd else "Set-Location $env:USERPROFILE"
+    command_file = (
+        f"{start_dir}\r\n{command}\r\n"
+        f"if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\r\n"
+        f"if (-not $?) {{ exit 1 }}\r\n"
+    )
+    runner = (
+        f"Set-Content '{folder}\\pid' $PID\r\n"
+        f"powershell.exe -NoProfile -ExecutionPolicy Bypass -File '{folder}\\command.ps1' *>&1 | "
+        f"Out-File -Encoding utf8 '{folder}\\out.log'\r\n"
+        f"Set-Content '{folder}\\exit' $LASTEXITCODE\r\n"
+    )
+    write_guest(vm, f"{folder}\\command.ps1", b"\xef\xbb\xbf" + command_file.encode())
+    write_guest(vm, f"{folder}\\run.ps1", b"\xef\xbb\xbf" + runner.encode())
+    register = (
+        f"$a = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "
+        f"'--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{folder}\\run.ps1\"'; "
+        f"$p = New-ScheduledTaskPrincipal -UserId 'ci' -LogonType Interactive -RunLevel Highest; "
+        f"$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -AllowStartIfOnBatteries; "
+        f"Register-ScheduledTask -TaskName '{job}' -Action $a -Principal $p -Settings $s -Force | Out-Null; "
+        f"Start-ScheduledTask -TaskName '{job}'; Start-Sleep -Milliseconds 600; "
+        f"Unregister-ScheduledTask -TaskName '{job}' -Confirm:$false"
+    )
+    if guest_exec(vm, register, stream=False) != 0:
+        die("starting the desktop task failed")
+    if detach:
+        return (0, "") if capture else 0
+    deadline = time.time() + timeout if timeout else None
+    while not (code_raw := read_guest(vm, f"{folder}\\exit")):
+        if deadline and time.time() > deadline:
+            pid = (read_guest(vm, f"{folder}\\pid") or b"").decode("utf-8-sig").strip()
+            if pid:
+                guest_exec(vm, f"taskkill.exe /PID {pid} /T /F", stream=False)
+            msg = f"timed out after {timeout} s; killed the command; log: {folder}\\out.log"
+            print(f"agent-vm: {msg}", file=sys.stderr)
+            return (124, msg) if capture else 124
+        time.sleep(1.0)
+    output = (read_guest(vm, f"{folder}\\out.log") or b"").decode("utf-8-sig", "replace")
+    guest_exec(vm, f"Remove-Item -Recurse -Force '{folder}'", stream=False)
+    code = int(code_raw.decode("utf-8-sig").strip() or 1)
+    if capture:
+        return code, output
+    sys.stdout.buffer.write(output.encode())
+    return code
+
+
+def copy_in(vm: Vm, src: str, dest: str) -> None:
+    """Copy a local file or directory into the guest, creating parent folders automatically.
+
+    @agent gemini-4-neon
+    """
+    src_path = Path(src).expanduser()
+    if not src_path.exists():
+        die(f"source does not exist: {src}")
+
+    if src_path.is_dir():
+        if vm.os == "macos":
+            guest_exec(vm, f"mkdir -p {shlex.quote(dest)}", stream=False)
+            subprocess.run([*scp_cmd(vm), "-r", f"{src_path}/.", f"ci@127.0.0.1:{dest}"], check=True)
+            return
+        with tempfile.NamedTemporaryFile(suffix=".tar") as tmp:
+            with tarfile.open(tmp.name, "w") as tf:
+                for child in src_path.iterdir():
+                    tf.add(child, arcname=child.name)
+            remote_tar = f"C:\\Windows\\Temp\\avm-{time.time_ns()}.tar" if vm.os == "windows" else f"/tmp/avm-{time.time_ns()}.tar"
+            copy_in(vm, tmp.name, remote_tar)
+            if vm.os == "windows":
+                cmd = (
+                    f"New-Item -ItemType Directory -Force '{dest}' | Out-Null; "
+                    f"tar -xf '{remote_tar}' -C '{dest}'; Remove-Item -Force '{remote_tar}'"
+                )
+            else:
+                cmd = f"mkdir -p {shlex.quote(dest)} && tar -xf {shlex.quote(remote_tar)} -C {shlex.quote(dest)} && rm -f {shlex.quote(remote_tar)}"
+            if guest_exec(vm, cmd, stream=False) != 0:
+                die(f"extracting directory into {dest} failed")
+        return
+
+    if vm.os == "macos":
+        parent = os.path.dirname(dest)
+        if parent:
+            guest_exec(vm, f"mkdir -p {shlex.quote(parent)}", stream=False)
+        subprocess.run([*scp_cmd(vm), str(src_path), f"ci@127.0.0.1:{dest}"], check=True)
+        return
+
+    if vm.os == "windows":
+        if "\\" in dest:
+            parent = dest.rsplit("\\", 1)[0]
+            guest_exec(vm, f"New-Item -ItemType Directory -Force '{parent}' | Out-Null", stream=False)
+    else:
+        parent = os.path.dirname(dest)
+        if parent:
+            guest_exec(vm, f"mkdir -p {shlex.quote(parent)}", stream=False)
+
+    with qga(vm, timeout=30) as ch:
+        handle = ch.call("guest-file-open", path=dest, mode="wb")
+        try:
+            with open(src_path, "rb") as f:
+                while chunk := f.read(1 << 20):
+                    ch.call("guest-file-write", handle=handle, **{"buf-b64": base64.b64encode(chunk).decode()})
+        finally:
+            ch.call("guest-file-close", handle=handle)
+
+
+def copy_out(vm: Vm, src: str, dest: str) -> None:
+    """Copy a file from the guest back to the host.
+
+    @agent gemini-4-neon
+    """
+    dest_path = Path(dest).expanduser()
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if vm.os == "macos":
+        subprocess.run([*scp_cmd(vm), f"ci@127.0.0.1:{src}", str(dest_path)], check=True)
+        return
+    with qga(vm, timeout=30) as ch:
+        handle = ch.call("guest-file-open", path=src, mode="rb")
+        try:
+            with open(dest_path, "wb") as f:
+                while True:
+                    part = ch.call("guest-file-read", handle=handle, count=1 << 20)
+                    f.write(base64.b64decode(part.get("buf-b64", "")))
+                    if part.get("eof"):
+                        break
+        finally:
+            ch.call("guest-file-close", handle=handle)
+
+
+def need_vm(name: str) -> Vm:
+    """Resolve an existing, running VM or exit with a clear hint.
+
+    @agent gemini-4-neon
+    """
+    vm = Vm(name)
+    if not vm.state:
+        die(f"no VM named {name}")
+    if not vm.running():
+        die(f"{name} is not running; start it with `agent-vm up {name}`")
+    return vm
+
+
+def format_view(vm: Vm) -> str:
+    """Format web viewer, VNC, RDP, SSH, and shared folder details for a VM.
+
+    @agent gemini-4-neon
+    """
+    ports = vm.state["ports"]
+    parts = [
+        f"{vm.name} ({vm.os}): http://127.0.0.1:{ports['web']}/",
+        f"vnc 127.0.0.1:{ports['vnc']}",
+    ]
+    if "rdp" in ports:
+        parts.append(f"rdp 127.0.0.1:{ports['rdp']} (ci / ci)")
+    parts.append(f"ssh -i {ssh_key()} -p {ports['ssh']} ci@127.0.0.1")
+    parts.append(f"shared {vm.shared_dir}")
+    return "  ".join(parts)
+
+
+def sweep_stopped() -> None:
+    """Clean up stopped throwaway VM directories.
+
+    @agent gemini-4-neon
+    """
+    for state in runs_dir().glob("*/state.json"):
+        vm = Vm(state.parent.name)
+        if not vm.state.get("keep") and not vm.name.startswith("build-") and not vm.running():
+            run_runtime("rm", "-f", vm.container, capture_output=True)
+            shutil.rmtree(vm.dir, ignore_errors=True)
+
+
+def up_vm(
+    name: str,
+    os_name: str | None = None,
+    keep: bool = False,
+    fresh: bool = False,
+    ram: str | None = None,
+    cpus: str | None = None,
+    ttl: float = 8.0,
+    wait: float = 15.0,
+    from_snapshot: str | None = None,
+    gpu: bool | None = None,
+) -> Vm:
+    """Boot a VM from a golden image or saved snapshot and wait until its guest agent responds.
+
+    @agent gemini-4-neon
+    """
+    vm = Vm(name)
+    if vm.running():
+        die(f"{name} is already running; inspect with `agent-vm view {name}`")
+
+    source_dir: Path | None = None
+    meta: dict[str, Any] = {}
+
+    if from_snapshot:
+        snap = snapshots_dir() / from_snapshot
+        meta_path = snap / "snapshot.json"
+        if not meta_path.exists():
+            die(f"no snapshot named {from_snapshot!r}; run `agent-vm list` to see available snapshots")
+        meta = json.loads(meta_path.read_text())
+        os_name = meta["os"]
+        source_dir = snap / "storage"
+    else:
+        os_name = os_name or vm.state.get("os")
+        if not os_name:
+            die("pass --os windows|linux|macos (or --from <snapshot>)")
+        golden = golden_dir() / os_name
+        meta_path = golden / "golden.json"
+        if not meta_path.exists():
+            die(f"no golden {os_name} image in {golden}; run `agent-vm build {os_name}` first")
+        meta = json.loads(meta_path.read_text())
+        source_dir = golden
+
+    keep_flag = keep or vm.state.get("keep", False)
+    if not (vm.dir / "storage").exists() or not keep_flag or fresh or from_snapshot:
+        nocow_dir(vm.dir)
+        clone_dir(source_dir, vm.dir / "storage")
+    vm.state["keep"] = keep_flag
+    if from_snapshot:
+        vm.state["from_snapshot"] = from_snapshot
+    start_vm(
+        vm,
+        os_name,
+        ram or meta["ram"],
+        cpus or meta["cpus"],
+        meta["disk"],
+        None if keep_flag else ttl,
+        gpu=gpu,
+    )
+    wait_ready(vm, wait)
+    return vm
+
+
+def down_vm(name: str, keep: bool = False) -> None:
+    """Stop a VM and delete its disk unless it was marked persistent.
+
+    Throwaway VMs stop immediately since their disk is discarded; kept VMs get a graceful shutdown.
+
+    @agent gemini-4-neon
+    """
+    vm = Vm(name)
+    persist = keep or bool(vm.state.get("keep"))
+    if persist:
+        run_runtime("stop", "-t", "120", vm.container, capture_output=True)
+        run_runtime("rm", "-f", vm.container, capture_output=True)
+    else:
+        run_runtime("rm", "-f", "-t", "2", vm.container, capture_output=True)
+        shutil.rmtree(vm.dir, ignore_errors=True)
+
+
+def snapshot_save(name: str, tag: str, restart: bool = True, wait: float = 15.0) -> Path:
+    """Save a copy-on-write disk checkpoint of a VM for fast multi-case test resets.
+
+    @agent gemini-4-neon
+    """
+    vm = Vm(name)
+    if not vm.state or not (vm.dir / "storage").exists():
+        die(f"no VM disk found for {name}")
+    was_running = vm.running()
+    if was_running:
+        run_runtime("stop", "-t", "120", vm.container, capture_output=True)
+        run_runtime("rm", "-f", vm.container, capture_output=True)
+
+    target = snapshots_dir() / tag
+    nocow_dir(target.parent)
+    shutil.rmtree(target, ignore_errors=True)
+    target.mkdir(parents=True, exist_ok=True)
+    clone_dir(vm.dir / "storage", target / "storage")
+    meta = {
+        "tag": tag,
+        "os": vm.os,
+        "ram": vm.state["ram"],
+        "cpus": vm.state["cpus"],
+        "disk": vm.state["disk"],
+        "source": name,
+        "created": time.strftime("%Y-%m-%d %H:%M"),
+    }
+    (target / "snapshot.json").write_text(json.dumps(meta, indent=2))
+
+    if was_running and restart:
+        start_vm(
+            vm,
+            vm.os,
+            vm.state["ram"],
+            vm.state["cpus"],
+            vm.state["disk"],
+            None if vm.state.get("keep") else 8.0,
+            gpu=vm.state.get("gpu"),
+        )
+        wait_ready(vm, wait)
+    return target
+
+
+def snapshot_restore(name: str, tag: str, wait: float = 15.0) -> Vm:
+    """Reset an existing VM's disk back to a saved checkpoint and boot it.
+
+    @agent gemini-4-neon
+    """
+    snap = snapshots_dir() / tag
+    meta_path = snap / "snapshot.json"
+    if not meta_path.exists():
+        die(f"no snapshot named {tag!r}")
+    meta = json.loads(meta_path.read_text())
+    vm = Vm(name)
+    run_runtime("stop", "-t", "120", vm.container, capture_output=True)
+    run_runtime("rm", "-f", vm.container, capture_output=True)
+    nocow_dir(vm.dir)
+    clone_dir(snap / "storage", vm.dir / "storage")
+    start_vm(
+        vm,
+        meta["os"],
+        vm.state.get("ram", meta["ram"]),
+        vm.state.get("cpus", meta["cpus"]),
+        meta["disk"],
+        None if vm.state.get("keep") else 8.0,
+        gpu=vm.state.get("gpu"),
+    )
+    wait_ready(vm, wait)
+    return vm
+
+
+def snapshot_delete(tag: str) -> None:
+    """Delete a saved VM checkpoint.
+
+    @agent gemini-4-neon
+    """
+    snap = snapshots_dir() / tag
+    if not snap.exists():
+        die(f"no snapshot named {tag!r}")
+    shutil.rmtree(snap)
+
+
+def list_state() -> str:
+    """Format a summary of golden images, snapshots, and VMs.
+
+    @agent gemini-4-neon
+    """
+    lines: list[str] = []
+    for golden in sorted(golden_dir().glob("*/golden.json")):
+        meta = json.loads(golden.read_text())
+        profile = f" ({meta['profile']})" if meta.get("profile") else ""
+        lines.append(f"golden   {meta['os']:12} built {meta['built']}{profile}")
+    for snap in sorted(snapshots_dir().glob("*/snapshot.json")):
+        meta = json.loads(snap.read_text())
+        lines.append(f"snapshot {meta['tag']:12} {meta['os']:8} created {meta['created']} (from {meta.get('source', '?')})")
+    for state in sorted(runs_dir().glob("*/state.json")):
+        vm = Vm(state.parent.name)
+        status = "running" if vm.running() else "stopped"
+        kept = "  kept" if vm.state.get("keep") else ""
+        lines.append(f"vm       {vm.name:12} {vm.os:8} {status}{kept}")
+    return "\n".join(lines) or "no golden images, snapshots, or VMs yet; run `agent-vm doctor`"
+
+
+def linux_seed(storage: Path) -> Path:
+    """Prepare the Ubuntu 24.04 cloud-init seed ISO and qcow2 disk.
+
+    @agent gemini-4-neon
+    """
+    image = download(UBUNTU_IMAGE, cache_dir() / "linux" / "noble-server-cloudimg-amd64.img")
+    shutil.copyfile(image, storage / "data.qcow2")
+    seed = nocow_dir(storage.parent / "seed")
+    key = Path(f"{ssh_key()}.pub").read_text().strip()
+    (seed / "user-data").write_text(LINUX_USER_DATA.replace("{key}", json.dumps(key)))
+    (seed / "meta-data").write_text("instance-id: ci-linux\nlocal-hostname: ci-linux\n")
+    made = run_runtime(
+        "run",
+        "--rm",
+        "-v",
+        f"{seed}:/seed",
+        "--entrypoint",
+        "genisoimage",
+        OS_SPECS["linux"]["image"],
+        "-quiet",
+        "-output",
+        "/seed/seed.iso",
+        "-volid",
+        "cidata",
+        "-joliet",
+        "-rock",
+        "/seed/user-data",
+        "/seed/meta-data",
+    )
+    if made.returncode != 0:
+        die("building the cloud-init seed failed")
+    return seed / "seed.iso"
+
+
+def build_windows_oem(oem: Path, profile: str = "dev") -> None:
+    """Assemble the Windows /oem unattended payload directory, auto-downloading missing files.
+
+    @agent gemini-4-neon
+    """
+    from .setup import ensure_windows_payloads
+
+    ensure_windows_payloads(profile=profile)
+    payloads = cache_dir() / "windows"
+    shutil.rmtree(oem, ignore_errors=True)
+    oem.mkdir(parents=True, exist_ok=True)
+    base_files = ("qemu-ga-x86_64.msi", "openssh-win64.msi")
+    dev_files = ("temurin25.msi", "git-64-bit.exe", "vc_redist.x64.exe")
+    wanted = base_files + (dev_files if profile == "dev" else ())
+    for name in wanted:
+        src = payloads / name
+        if not src.exists():
+            die(f"missing Windows payload: {src}")
+        shutil.copy(src, oem / name)
+    if profile == "dev" and (cache_dir() / "mesa" / "systemwidedeploy.cmd").exists():
+        shutil.copytree(cache_dir() / "mesa", oem / "mesa", ignore=shutil.ignore_patterns("*.7z", "x86"))
+    shutil.copy(f"{ssh_key()}.pub", oem / "authorized_keys")
+    script = WINDOWS_INSTALL_BASE + (WINDOWS_INSTALL_DEV_EXTRAS if profile == "dev" else "") + "echo done> C:\\OEM\\done.txt\n"
+    (oem / "install.bat").write_text(script.replace("\n", "\r\n"))
+
+
+def finish_golden(vm: Vm, os_name: str, profile: str | None = None) -> Path:
+    """Stop a build VM and promote its storage directory to the golden image.
+
+    @agent gemini-4-neon
+    """
+    run_runtime("stop", "-t", "120", vm.container, stdout=subprocess.DEVNULL)
+    run_runtime("rm", "-f", vm.container, stdout=subprocess.DEVNULL)
+    target = golden_dir() / os_name
+    shutil.rmtree(target, ignore_errors=True)
+    nocow_dir(target.parent)
+    os.rename(vm.dir / "storage", target)
+    meta: dict[str, Any] = {
+        "os": os_name,
+        "ram": vm.state["ram"],
+        "cpus": vm.state["cpus"],
+        "disk": vm.state["disk"],
+        "built": time.strftime("%Y-%m-%d %H:%M"),
+    }
+    if profile:
+        meta["profile"] = profile
+    (target / "golden.json").write_text(json.dumps(meta, indent=2))
+    shutil.rmtree(vm.dir, ignore_errors=True)
+    return target
+
+
+def build_vm(
+    os_name: str,
+    force: bool = False,
+    ram: str | None = None,
+    cpus: str | None = None,
+    disk: str | None = None,
+    timeout: int = 120,
+    profile: str = "dev",
+) -> Path | None:
+    """Build a golden VM image for windows, linux, or macos.
+
+    @agent gemini-4-neon
+    """
+    target = golden_dir() / os_name
+    if (target / "golden.json").exists() and not force:
+        die(f"{target} already exists; pass --force to rebuild")
+    vm = Vm(f"build-{os_name}")
+    run_runtime("rm", "-f", vm.container, capture_output=True)
+    shutil.rmtree(vm.dir, ignore_errors=True)
+    storage = nocow_dir(vm.dir / "storage")
+    spec = OS_SPECS[os_name]
+    extra_args: list[str] = []
+    extra_env: dict[str, str] = {}
+    marker: str | None = None
+
+    if os_name == "windows":
+        build_windows_oem(vm.dir / "oem", profile=profile)
+        extra_args = ["-v", f"{vm.dir / 'oem'}:/oem"]
+        iso = cache_dir() / "windows-win11x64.iso"
+        if iso.exists():
+            extra_args += ["-v", f"{iso}:/custom.iso:ro"]
+        marker = r"C:\OEM\done.txt"
+    elif os_name == "linux":
+        seed = linux_seed(storage)
+        extra_args = ["-v", f"{seed}:/seed.iso:ro"]
+        extra_env = {"ARGUMENTS": "-drive file=/seed.iso,if=virtio,format=raw,readonly=on"}
+        marker = "/var/lib/ci-ready"
+
+    resolved_ram = "8G" if os_name == "macos" else (ram or spec["ram"])
+    start_vm(vm, os_name, resolved_ram, cpus or spec["cpus"], disk or spec["disk"], None, extra_env, extra_args)
+    print(f"agent-vm: building {os_name}; watch at http://127.0.0.1:{vm.state['ports']['web']}/", flush=True)
+    if os_name == "macos":
+        print(
+            "agent-vm: macOS requires interactive install (Apple EULA applies only to Apple hardware).\n"
+            "  1. Open the web viewer above or drive `build-macos` via agent-vm.\n"
+            "  2. Disk Utility -> erase VirtIO disk as APFS, Reinstall macOS.\n"
+            "  3. Create user `ci` / `cici`, enable SSH (`launchctl bootstrap system /System/Library/LaunchDaemons/ssh.plist`),\n"
+            "     install ~/.ssh/authorized_keys from ~/.local/share/agent-vm/id_ed25519.pub, and enable autologin.\n"
+            "  4. Run `agent-vm finish macos`."
+        )
+        return None
+    wait_ready(vm, timeout, marker)
+    if os_name == "linux":
+        wait_ready(vm, 30)
+    return finish_golden(vm, os_name, profile=profile if os_name == "windows" else None)

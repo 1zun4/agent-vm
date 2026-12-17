@@ -1,0 +1,54 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-vm"
+version = "0.1.0"
+description = "Fast, disposable Windows, Linux, and macOS VMs for AI coding agents over MCP and CLI."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [{ name = "Izuna", email = "1zun4@users.noreply.github.com" }]
+keywords = ["ai", "agent", "mcp", "vm", "kvm", "testing", "windows", "linux", "macos", "skill"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Testing",
+]
+dependencies = [
+    "mcp>=2.3,<3",
+    "pillow>=10.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+agent-vm = "agent_vm.cli:main"
+agent-vm-mcp = "agent_vm.mcp_server:main"
+
+[project.urls]
+Homepage = "https://github.com/1zun4/agent-vm"
+Repository = "https://github.com/1zun4/agent-vm"
+Issues = "https://github.com/1zun4/agent-vm/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agent_vm"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,18 @@
+{
+  "date": "2026-12-17",
+  "change": "feat: initial agent-vm CLI, MCP server, skill, and 3-OS demos",
+  "tool": "antigravity",
+  "models": [
+    {
+      "model": "gemini-4-neon",
+      "provider": "google",
+      "tokens": {
+        "input": 369404,
+        "cachedInput": 16433251,
+        "cacheWrite": 0,
+        "output": 119011
+      },
+      "usd": 5.36
+    }
+  ]
+}

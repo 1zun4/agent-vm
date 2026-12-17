@@ -1,0 +1,14 @@
+{
+  "name": "agent-vm",
+  "owner": {
+    "name": "Izuna",
+    "url": "https://github.com/1zun4"
+  },
+  "plugins": [
+    {
+      "name": "agent-vm",
+      "source": "./",
+      "description": "Fast, disposable Windows 11, Ubuntu Desktop, and macOS VMs for AI coding agents over MCP and CLI."
+    }
+  ]
+}

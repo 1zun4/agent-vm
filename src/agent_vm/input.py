@@ -1,0 +1,278 @@
+"""Mouse, keyboard, drag, scroll, and multi-step batch input over QEMU QMP."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Iterator
+from typing import Any
+
+from .core import Vm, die, qmp
+from .screen import ACTIVE_RECORDERS, capture_image, record_action, screen_size, wait_screen_change
+from .ui import find_element, wait_for_element
+
+SHIFTED = dict(zip('~!@#$%^&*()_+{}|:"<>?', "`1234567890-=[]\\;',./"))
+QCODES = {
+    "`": "grave_accent",
+    "-": "minus",
+    "=": "equal",
+    "[": "bracket_left",
+    "]": "bracket_right",
+    "\\": "backslash",
+    ";": "semicolon",
+    "'": "apostrophe",
+    ",": "comma",
+    ".": "dot",
+    "/": "slash",
+    " ": "spc",
+    "\n": "ret",
+    "\t": "tab",
+}
+ALIASES = {
+    "enter": "ret",
+    "return": "ret",
+    "escape": "esc",
+    "del": "delete",
+    "win": "meta_l",
+    "super": "meta_l",
+    "cmd": "meta_l",
+    "meta": "meta_l",
+    "space": "spc",
+    "backspace": "backspace",
+    "pgup": "pgup",
+    "pgdn": "pgdn",
+}
+
+
+def qcode(name: str) -> str:
+    """Normalize a key name or alias to a QEMU QKeyCode.
+
+    @agent gemini-4-neon
+    """
+    low = ALIASES.get(name.lower(), name.lower())
+    return QCODES.get(low, low)
+
+
+def text_keys(text: str) -> Iterator[list[str]]:
+    """Yield QEMU key-chord sequences to type ASCII text on a US layout.
+
+    @agent gemini-4-neon
+    """
+    for char in text:
+        if char.isalpha() and char.isascii():
+            yield ["shift", char.lower()] if char.isupper() else [char]
+        elif char.isdigit():
+            yield [char]
+        elif char in SHIFTED:
+            yield ["shift", qcode(SHIFTED[char])]
+        elif char in QCODES:
+            yield [QCODES[char]]
+        else:
+            die(f"cannot type {char!r}; copy a file in instead")
+
+
+def pointer(vm: Vm, x: float, y: float, buttons: list[str] | tuple[str, ...] = (), down_up: bool = True) -> None:
+    """Move the VM pointer to native screen pixel `(x, y)` and optionally click buttons.
+
+    @agent gemini-4-neon
+    """
+    width, height = screen_size(vm)
+    move = [
+        {"type": "abs", "data": {"axis": "x", "value": round(x * 32767 / max(width - 1, 1))}},
+        {"type": "abs", "data": {"axis": "y", "value": round(y * 32767 / max(height - 1, 1))}},
+    ]
+    with qmp(vm) as ch:
+        ch.call("input-send-event", events=move)
+        if buttons:
+            time.sleep(0.08)
+        for idx, button in enumerate(buttons):
+            if idx > 0:
+                time.sleep(0.06)
+            ch.call("input-send-event", events=[{"type": "btn", "data": {"button": button, "down": True}}])
+            if down_up:
+                time.sleep(0.05)
+                ch.call("input-send-event", events=[{"type": "btn", "data": {"button": button, "down": False}}])
+
+
+def drag(vm: Vm, x1: float, y1: float, x2: float, y2: float) -> None:
+    """Drag with the left mouse button from `(x1, y1)` to `(x2, y2)`.
+
+    @agent gemini-4-neon
+    """
+    width, height = screen_size(vm)
+
+    def scale(val: float, size: int) -> int:
+        return round(val * 32767 / max(size - 1, 1))
+
+    with qmp(vm) as ch:
+        ch.call(
+            "input-send-event",
+            events=[
+                {"type": "abs", "data": {"axis": "x", "value": scale(x1, width)}},
+                {"type": "abs", "data": {"axis": "y", "value": scale(y1, height)}},
+            ],
+        )
+        time.sleep(0.1)
+        ch.call("input-send-event", events=[{"type": "btn", "data": {"button": "left", "down": True}}])
+        time.sleep(0.1)
+        steps = max(1, int(max(abs(x2 - x1), abs(y2 - y1)) / 4))
+        for step in range(1, steps + 1):
+            x = x1 + (x2 - x1) * step / steps
+            y = y1 + (y2 - y1) * step / steps
+            ch.call(
+                "input-send-event",
+                events=[
+                    {"type": "abs", "data": {"axis": "x", "value": scale(x, width)}},
+                    {"type": "abs", "data": {"axis": "y", "value": scale(y, height)}},
+                ],
+            )
+            time.sleep(0.016)
+        time.sleep(0.1)
+        ch.call("input-send-event", events=[{"type": "btn", "data": {"button": "left", "down": False}}])
+
+
+def scroll(vm: Vm, x: float, y: float, amount: int) -> None:
+    """Scroll the mouse wheel at `(x, y)` by `amount` steps (positive scrolls up).
+
+    @agent gemini-4-neon
+    """
+    pointer(vm, x, y)
+    button = "wheel-up" if amount > 0 else "wheel-down"
+    with qmp(vm) as ch:
+        for _ in range(abs(amount)):
+            ch.call("input-send-event", events=[{"type": "btn", "data": {"button": button, "down": True}}])
+            ch.call("input-send-event", events=[{"type": "btn", "data": {"button": button, "down": False}}])
+
+
+def send_keys(vm: Vm, combos: list[list[str]]) -> None:
+    """Send key chords sequentially over QMP and flush QEMU's input queue.
+
+    @agent gemini-4-neon
+    """
+    with qmp(vm) as ch:
+        for keys in combos:
+            ch.call("send-key", keys=[{"type": "qcode", "data": k} for k in keys], **{"hold-time": 40})
+            time.sleep(0.07)
+        # Zero-length relative pointer event flushes QEMU's queued final keystroke immediately
+        ch.call("input-send-event", events=[{"type": "rel", "data": {"axis": "x", "value": 0}}])
+
+
+def resolve_target(
+    vm: Vm,
+    x: float | None = None,
+    y: float | None = None,
+    text: str | None = None,
+    role: str | None = None,
+    nth: int = 0,
+) -> tuple[float, float, str]:
+    """Resolve pixel coordinates or a named accessibility element into `(x, y, description)`.
+
+    @agent gemini-4-neon
+    """
+    if text:
+        element = find_element(vm, text, role=role, nth=nth)
+        if not element:
+            raise ValueError(f"no element named {text!r} on screen; call vm_ui to list visible controls")
+        return float(element["x"]), float(element["y"]), f"{element['role']} {element['name']!r} at {element['x']},{element['y']}"
+    if x is None or y is None:
+        raise ValueError("specify x and y, or text")
+    return float(x), float(y), f"at {int(x)},{int(y)}"
+
+
+def run_batch(
+    vm: Vm,
+    steps: list[dict[str, Any]],
+    delay: float = 0.25,
+) -> list[str]:
+    """Execute a sequence of UI input steps in a single round trip, returning a log of completed steps.
+
+    Supported actions: `click`, `move`, `type`, `key`, `scroll`, `drag`, `sleep`, `wait_for`, `wait_change`.
+
+    @agent gemini-4-neon
+    """
+    log: list[str] = []
+    recording = vm.name in ACTIVE_RECORDERS
+    for idx, step in enumerate(steps):
+        action = str(step.get("action", "")).lower().strip()
+        try:
+            if action == "click":
+                px, py, note = resolve_target(
+                    vm,
+                    x=step.get("x"),
+                    y=step.get("y"),
+                    text=step.get("text"),
+                    role=step.get("role"),
+                    nth=int(step.get("nth", 0)),
+                )
+                button = str(step.get("button", "left"))
+                double = bool(step.get("double", False))
+                if recording:
+                    record_action(vm, capture_image(vm), caption=f"click {step.get('text') or f'{int(px)},{int(py)}'}", cursor=(px, py), clicked=True)
+                pointer(vm, px, py, [button] * (2 if double else 1))
+                log.append(f"{idx + 1}. clicked {note}")
+            elif action == "move":
+                px, py, note = resolve_target(vm, x=step.get("x"), y=step.get("y"), text=step.get("text"))
+                pointer(vm, px, py)
+                if recording:
+                    record_action(vm, capture_image(vm), caption=f"hover {step.get('text') or f'{int(px)},{int(py)}'}", cursor=(px, py), clicked=False)
+                log.append(f"{idx + 1}. moved {note}")
+            elif action == "type":
+                text = str(step.get("text", ""))
+                enter = bool(step.get("enter", False))
+                keys = list(text_keys(text)) + ([["ret"]] if enter else [])
+                send_keys(vm, keys)
+                if recording:
+                    time.sleep(0.15)
+                    preview = text if len(text) <= 28 else text[:25] + "..."
+                    record_action(vm, capture_image(vm), caption=f"type {preview!r}")
+                log.append(f"{idx + 1}. typed {len(text)} chars" + (" + enter" if enter else ""))
+            elif action == "key":
+                raw = step.get("combos") or step.get("keys") or []
+                combos = [raw] if isinstance(raw, str) else list(raw)
+                send_keys(vm, [[qcode(k) for k in combo.split("-")] for combo in combos])
+                if recording:
+                    time.sleep(0.15)
+                    record_action(vm, capture_image(vm), caption=f"key {' '.join(combos)}")
+                log.append(f"{idx + 1}. key {' '.join(combos)}")
+            elif action == "scroll":
+                x, y, amount = float(step["x"]), float(step["y"]), int(step["amount"])
+                scroll(vm, x, y, amount)
+                if recording:
+                    time.sleep(0.15)
+                    record_action(vm, capture_image(vm), caption=f"scroll {amount}", cursor=(x, y))
+                log.append(f"{idx + 1}. scrolled {amount} at {int(x)},{int(y)}")
+            elif action == "drag":
+                drag(vm, float(step["x1"]), float(step["y1"]), float(step["x2"]), float(step["y2"]))
+                if recording:
+                    time.sleep(0.15)
+                    record_action(vm, capture_image(vm), caption="drag", cursor=(float(step["x2"]), float(step["y2"])))
+                log.append(f"{idx + 1}. dragged")
+            elif action == "sleep":
+                secs = float(step.get("seconds", 1.0))
+                time.sleep(secs)
+                log.append(f"{idx + 1}. slept {secs:g}s")
+            elif action == "wait_for":
+                target = step.get("text") or step.get("texts")
+                if not target:
+                    raise ValueError("wait_for requires `text` or `texts`")
+                el = wait_for_element(vm, target, role=step.get("role"), timeout=float(step.get("timeout", 30)))
+                if not el:
+                    raise TimeoutError(f"{target!r} did not appear within {step.get('timeout', 30)}s")
+                log.append(f"{idx + 1}. found {el['role']} {el['name']!r} at {el['x']},{el['y']}")
+            elif action == "wait_change":
+                mode = str(step.get("mode", "change"))
+                ok, _ = wait_screen_change(
+                    vm,
+                    mode=mode,
+                    timeout=float(step.get("timeout", 20)),
+                    stable_for=float(step.get("stable_for", 1.5)),
+                )
+                if not ok:
+                    raise TimeoutError(f"screen did not reach {mode!r} within {step.get('timeout', 20)}s")
+                log.append(f"{idx + 1}. screen {mode}")
+            else:
+                raise ValueError(f"unknown batch action: {action!r}")
+        except Exception as exc:
+            raise RuntimeError(f"batch stopped at step {idx + 1} ({action}): {exc}\ncompleted:\n" + "\n".join(log)) from exc
+        if idx + 1 < len(steps) and delay > 0 and action != "sleep":
+            time.sleep(delay)
+    return log
