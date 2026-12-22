@@ -534,6 +534,17 @@ def _cmd_mcp(_: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_hub(args: argparse.Namespace) -> int:
+    """Serve the VMs to T3 Code's Device panel, and the MCP tools, over HTTP.
+
+    @agent claude-opus-5-6
+    """
+    from .hub import serve
+
+    serve(args.host, args.port)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level `agent-vm` CLI argument parser.
 
@@ -549,6 +560,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="emit machine-readable JSON diagnostics")
     p.set_defaults(handler=_cmd_doctor)
     sub.add_parser("mcp", help="run the persistent stdio MCP server").set_defaults(handler=_cmd_mcp)
+    p = sub.add_parser("hub", help="serve VMs to T3 Code's Device panel; needs AGENT_VM_HUB_TOKEN")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=4717)
+    p.set_defaults(handler=_cmd_hub)
     sub.add_parser("list", help="list golden images, snapshots, and VMs").set_defaults(handler=_cmd_list)
 
     p = sub.add_parser("setup", help="wire up MCP client config or download Windows payloads")

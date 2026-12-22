@@ -1,0 +1,156 @@
+"""A VM's live display over VNC: one connection that every viewer shares, for video and input."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import io
+import struct
+import time
+from collections.abc import Callable, Iterator
+from typing import Any
+
+from PIL import Image
+
+from .core import Vm
+
+RAW, DESKTOP_SIZE, LED_STATE = 0, -223, -261
+
+
+class Display:
+    """A VM's screen over one VNC connection that its viewers share: the newest frame as JPEG, plus pointer and keys.
+
+    @agent claude-opus-5-6
+    """
+
+    def __init__(self, port: int):
+        self.viewers = 0
+        self.phone = False
+        self.size = (0, 0)
+        self.image = Image.new("RGB", (1, 1))
+        self.frame = b""
+        self.number = 0
+        self.changed = asyncio.Event()
+        self.writer: asyncio.StreamWriter | None = None
+        self.connection = asyncio.create_task(self.connect(port))
+
+    @property
+    def closed(self) -> bool:
+        return self.connection.done()
+
+    async def connect(self, port: int) -> None:
+        try:
+            reader, self.writer = await asyncio.open_connection("127.0.0.1", port, limit=1 << 22)
+            await self.follow(reader, self.writer)
+        except (OSError, EOFError):
+            pass
+        finally:
+            if self.writer:
+                self.writer.close()
+            self.changed.set()
+
+    async def follow(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Open a shared RFB session, then ask for one update after another, at most 12 a second."""
+        read = reader.readexactly
+        writer.write(await read(12))
+        if 1 not in await read((await read(1))[0]):
+            raise ConnectionError("VNC asks for a password")
+        writer.write(b"\x01")
+        if any(await read(4)):
+            raise ConnectionError("VNC refused the connection")
+        writer.write(b"\x01")
+        self.resize(*struct.unpack(">HH", await read(4)))
+        await read(16)
+        await read(int.from_bytes(await read(4)))
+        writer.write(struct.pack(">B3xBBBBHHHBBB3x", 0, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0))
+        writer.write(struct.pack(">BxH3i", 2, 3, RAW, DESKTOP_SIZE, LED_STATE))
+        incremental = 0
+        while True:
+            started = time.monotonic()
+            writer.write(struct.pack(">BBHHHH", 3, incremental, 0, 0, *self.size))
+            size, painted = self.size, await self.update(read)
+            incremental = int(self.size == size)
+            if painted:
+                self.frame = await asyncio.to_thread(self.paint, painted)
+                self.number += 1
+                self.changed.set()
+                self.changed = asyncio.Event()
+            await asyncio.sleep(max(0.0, 0.08 - (time.monotonic() - started)))
+
+    def resize(self, width: int, height: int) -> None:
+        self.size, self.image = (width, height), Image.new("RGB", (width, height))
+
+    async def update(self, read: Callable[[int], Any]) -> list[tuple[int, int, int, int, bytes]]:
+        """Read up to the next framebuffer update and return the rectangles it paints."""
+        while kind := (await read(1))[0]:
+            if kind == 1:
+                await read(6 * struct.unpack(">xxxH", await read(5))[0])
+            elif kind == 3:
+                await read(struct.unpack(">xxxI", await read(7))[0])
+        painted = []
+        for _ in range(struct.unpack(">xH", await read(3))[0]):
+            x, y, width, height, encoding = struct.unpack(">HHHHi", await read(12))
+            if encoding == DESKTOP_SIZE:
+                self.resize(width, height)
+            elif encoding == LED_STATE:
+                await read(1)
+            else:
+                painted.append((x, y, width, height, await read(width * height * 4)))
+        return painted
+
+    def paint(self, rectangles: list[tuple[int, int, int, int, bytes]]) -> bytes:
+        for x, y, width, height, pixels in rectangles:
+            self.image.paste(Image.frombuffer("RGB", (width, height), pixels, "raw", "BGRX", 0, 1), (x, y))
+        out = io.BytesIO()
+        self.image.save(out, "JPEG", quality=70)
+        return out.getvalue()
+
+    async def next_frame(self, seen: int) -> tuple[int, bytes]:
+        """Wait up to 5 seconds for a frame after number `seen`; without one the bytes are empty."""
+        if self.number == seen and not self.closed:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.changed.wait(), 5)
+        return self.number, self.frame if self.number != seen else b""
+
+    def pointer(self, buttons: int, x: float, y: float) -> None:
+        across, down = (round(min(max(at, 0.0), 1.0) * (size - 1)) for at, size in zip((x, y), self.size))
+        self.send(struct.pack(">BBHH", 5, buttons, across, down))
+
+    def key(self, keysym: int, down: bool) -> None:
+        self.send(struct.pack(">BBxxI", 4, down, keysym))
+
+    def chord(self, *keysyms: int) -> None:
+        for keysym in keysyms:
+            self.key(keysym, True)
+        for keysym in reversed(keysyms):
+            self.key(keysym, False)
+
+    def send(self, message: bytes) -> None:
+        if self.number and self.writer and not self.closed:
+            self.writer.write(message)
+
+
+DISPLAYS: dict[str, Display] = {}
+
+
+@contextlib.contextmanager
+def watching(vm: Vm) -> Iterator[Display]:
+    """Share a running VM's display: connected for its first viewer and closed with the last, however that one leaves.
+
+    Joining and leaving never wait for anything, so no viewer can be cancelled halfway and keep the connection open.
+
+    @agent claude-opus-5-6
+    """
+    display = DISPLAYS.get(vm.name)
+    if display is None or display.closed:
+        display = DISPLAYS[vm.name] = Display(int(vm.state["ports"]["vnc"]))
+    display.viewers += 1
+    try:
+        with vm.in_use():
+            yield display
+    finally:
+        display.viewers -= 1
+        if not display.viewers:
+            display.connection.cancel()
+            if DISPLAYS.get(vm.name) is display:
+                del DISPLAYS[vm.name]

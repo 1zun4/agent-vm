@@ -125,6 +125,9 @@ agent-vm down w1
 agent-vm run --os windows --desktop --copy src.tar='C:\ci\src.tar' \
   --fetch 'C:\ci\test.log=test.log' \
   -- 'tar -xf C:\ci\src.tar -C C:\ci; cd C:\ci; .\test.ps1'
+
+# T3 Code's Device panel: list, start, watch and stop VMs
+AGENT_VM_HUB_TOKEN=<32 or more characters> agent-vm hub --port 4717
 ```
 
 Set `AGENT_VM_HOME` to move golden images, caches, and runs (default: `~/.local/share/agent-vm`). Set `AGENT_VM_RUNTIME=docker` to force Docker when both Docker and Podman are installed.

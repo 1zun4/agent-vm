@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import fcntl
 import json
 import os
@@ -14,10 +15,11 @@ import sys
 import tarfile
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Self
 
-from . import remote
+from . import limits, remote
 
 OS_SPECS: dict[str, dict[str, Any]] = {
     "windows": {
@@ -222,6 +224,14 @@ def has_dri_gpu() -> bool:
     return False
 
 
+def uses_gpu(os_name: str, gpu: bool | None) -> bool:
+    """Tell whether a VM shares the host's GPU: a Linux guest does when there is one, unless `gpu` is False.
+
+    @agent claude-opus-5-6
+    """
+    return os_name == "linux" and (has_dri_gpu() if gpu is None else gpu)
+
+
 def run_runtime(*args: str, check: bool = False, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
     """Execute a container runtime command.
 
@@ -318,6 +328,16 @@ def download(url: str, dest: Path) -> Path:
     return dest
 
 
+def path_segment(name: str) -> str:
+    """Return a VM or snapshot name, refusing one that would leave its folder.
+
+    @agent claude-opus-5-6
+    """
+    if name in ("", ".", "..") or "/" in name or "\0" in name:
+        die(f"{name!r} is not a valid name")
+    return name
+
+
 class Vm:
     """Represents a named VM instance and its on-disk runtime state.
 
@@ -330,7 +350,7 @@ class Vm:
 
     def __init__(self, name: str):
         self.name = name
-        self.dir = runs_dir() / name
+        self.dir = runs_dir() / path_segment(name)
         self.container = f"vm-{name}"
         state_path = self.dir / "state.json"
         self.state: dict[str, Any] = json.loads(state_path.read_text()) if state_path.exists() else {}
@@ -352,6 +372,11 @@ class Vm:
         return bool(self.unit or self.ssh)
 
     @property
+    def disposable(self) -> bool:
+        """Whether the VM goes away with its disk when it stops."""
+        return not (self.external or self.state.get("keep") or self.name.startswith("build-"))
+
+    @property
     def user(self) -> str:
         return str(self.state.get("user", "ci"))
 
@@ -361,7 +386,41 @@ class Vm:
 
     def save(self) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
-        (self.dir / "state.json").write_text(json.dumps(self.state, indent=2))
+        part = self.dir / "state.json.part"
+        part.write_text(json.dumps(self.state, indent=2))
+        os.replace(part, self.dir / "state.json")
+
+    @property
+    def started(self) -> float:
+        """When the container was last started, which is when its state was saved."""
+        return (self.dir / "state.json").stat().st_mtime
+
+    @contextlib.contextmanager
+    def in_use(self) -> Iterator[None]:
+        """Keep the hub from stopping the VM as unused meanwhile and start its 30 minutes over at the end."""
+        (self.dir / "ctl").mkdir(exist_ok=True)
+        with (self.dir / "ctl" / "used.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            try:
+                yield
+            finally:
+                os.utime(lock.fileno())
+
+    def busy(self) -> bool:
+        """Whether a command, a viewer or a snapshot uses the VM right now."""
+        for path in (self.dir / "ctl").glob("*.lock"):
+            with path.open() as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+        return False
+
+    def last_used(self) -> float:
+        """When something last used the VM, or now while it still does."""
+        if self.busy():
+            return time.time()
+        return max([self.started, *(path.stat().st_mtime for path in (self.dir / "ctl").glob("*.lock"))])
 
     def running(self) -> bool:
         if self.unit:
@@ -373,6 +432,51 @@ class Vm:
 
     def socket(self, kind: str) -> Path:
         return self.dir / "ctl" / f"{kind}.sock"
+
+
+def host_memory() -> tuple[int, int]:
+    """Return the host's available and total memory in bytes.
+
+    @agent claude-opus-5-6
+    """
+    fields = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
+    available, total = (int(fields[name].split()[0]) * 1024 for name in ("MemAvailable", "MemTotal"))
+    return available, total
+
+
+def promised_memory() -> int:
+    """Return the memory in bytes that running VMs were granted but do not use yet.
+
+    @agent claude-opus-5-6
+    """
+
+    def ask(*args: str) -> str:
+        return run_runtime(*args, capture_output=True, text=True).stdout
+
+    names = ask("ps", "--filter", "label=agent-vm", "--format", "{{.Names}}").split()
+    if not names:
+        return 0
+    stats = ask("stats", "--no-stream", "--format", "{{.Name}} {{.MemUsage}}", *names)
+    used = dict(line.split(maxsplit=1) for line in stats.splitlines() if line.strip())
+    promised = 0
+    for container in json.loads(ask("inspect", *names) or "[]"):
+        name = container["Name"].lstrip("/")
+        ram = dict(entry.split("=", 1) for entry in container["Config"]["Env"] if "=" in entry).get("RAM_SIZE", "0")
+        granted = container["HostConfig"]["Memory"] or limits.container_memory(ram, gpu=True)
+        promised += max(0, granted - (limits.usage_bytes(used[name]) if name in used else 0))
+    return promised
+
+
+def ensure_memory(name: str, ram: str, gpu: bool) -> int:
+    """Return the memory cap for a VM's container, or exit when starting it could run the host out of memory.
+
+    @agent claude-opus-5-6
+    """
+    needed = limits.container_memory(ram, gpu)
+    refusal = limits.refusal(name, needed, *host_memory(), promised_memory())
+    if refusal:
+        die(refusal)
+    return needed
 
 
 def start_vm(
@@ -387,6 +491,9 @@ def start_vm(
     gpu: bool | None = None,
 ) -> None:
     """Start the QEMU container for a VM inside the caller's process tree.
+
+    Every VM starts here, one at a time, so the memory check sees all the others. Its container can never take more
+    than that check allowed for, and the kernel kills it before anything else on the host.
 
     @agent gemini-4-neon
     @agent claude-opus-5-6
@@ -408,7 +515,7 @@ def start_vm(
     else:
         env["QGA"] = "/ctl/qga.sock"
 
-    use_gpu = (has_dri_gpu() if gpu is None else gpu) if image_os == "linux" else False
+    use_gpu = uses_gpu(image_os, gpu)
     if use_gpu:
         env["GPU"] = "Y"
 
@@ -424,6 +531,8 @@ def start_vm(
         "/dev/kvm",
         "--stop-timeout",
         "120",
+        "--oom-score-adj",
+        "1000",
         "--label",
         f"agent-vm={vm.name}",
         "-v",
@@ -445,14 +554,19 @@ def start_vm(
         options += ["-p", f"127.0.0.1:{port}:{spec['ports'][kind]}"]
         if kind == "rdp":
             options += ["-p", f"127.0.0.1:{port}:{spec['ports'][kind]}/udp"]
-    options += [*extra_args, spec["image"]]
-    run_runtime("rm", "-f", vm.container, capture_output=True)
-    started = run_runtime(*options, capture_output=True, text=True)
-    if started.returncode != 0:
-        detail = started.stderr.strip() or started.stdout.strip()
-        die(f"starting {vm.container} failed: {detail}")
-    vm.state.update({"os": image_os, "ports": ports, "ram": ram, "cpus": cpus, "disk": disk, "gpu": use_gpu})
-    vm.save()
+    with (home_dir() / "start.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if vm.running():
+            die(f"{vm.name} is already running; inspect with `agent-vm view {vm.name}`")
+        cap = str(ensure_memory(vm.name, ram, use_gpu))
+        options += ["--memory", cap, "--memory-swap", cap, *extra_args, spec["image"]]
+        run_runtime("rm", "-f", vm.container, capture_output=True)
+        started = run_runtime(*options, capture_output=True, text=True)
+        if started.returncode != 0:
+            detail = started.stderr.strip() or started.stdout.strip()
+            die(f"starting {vm.container} failed: {detail}")
+        vm.state.update({"os": image_os, "ports": ports, "ram": ram, "cpus": cpus, "disk": disk, "gpu": use_gpu, "ttl": ttl})
+        vm.save()
 
 
 def connect_unix(path: Path, timeout: float = 30) -> socket.socket:
@@ -669,9 +783,13 @@ def guest_ready(vm: Vm) -> bool:
     """Probe whether the guest is ready to accept commands.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     if vm.os == "macos":
-        return subprocess.run([*ssh_cmd(vm), "true"], check=False, capture_output=True).returncode == 0
+        try:
+            return subprocess.run([*ssh_cmd(vm), "true"], check=False, capture_output=True, timeout=15).returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
     try:
         with qga(vm, timeout=5) as ch:
             ch.call("guest-ping")
@@ -815,12 +933,14 @@ def guest_exec(
     """Execute a command in the guest via SSH (macOS) or QGA (Windows/Linux).
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     if vm.os == "macos":
         if cwd:
             command = f"cd {shlex.quote(cwd)} && {command}"
         try:
-            done = subprocess.run([*ssh_cmd(vm), command], check=False, capture_output=True, timeout=timeout)
+            with vm.in_use():
+                done = subprocess.run([*ssh_cmd(vm), command], check=False, capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             print(f"agent-vm: timed out after {timeout} s", file=sys.stderr)
             return (124, "") if capture else 124
@@ -1022,13 +1142,15 @@ def need_vm(name: str) -> Vm:
     """Resolve an existing, running VM or exit with a clear hint.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     vm = Vm(name)
     if not vm.state:
         die(f"no VM named {name}")
     if not vm.running():
         die(f"{name} is not running; start it with `agent-vm up {name}`")
-    return vm
+    with vm.in_use():
+        return vm
 
 
 def format_view(vm: Vm) -> str:
@@ -1059,9 +1181,7 @@ def sweep_stopped() -> None:
     """
     for state in runs_dir().glob("*/state.json"):
         vm = Vm(state.parent.name)
-        if vm.external or vm.state.get("keep") or vm.name.startswith("build-"):
-            continue
-        if not vm.running():
+        if vm.disposable and not vm.running() and not vm.busy():
             run_runtime("rm", "-f", vm.container, capture_output=True)
             shutil.rmtree(vm.dir, ignore_errors=True)
 
@@ -1101,7 +1221,7 @@ def up_vm(
     meta: dict[str, Any] = {}
 
     if from_snapshot:
-        snap = snapshots_dir() / from_snapshot
+        snap = snapshots_dir() / path_segment(from_snapshot)
         meta_path = snap / "snapshot.json"
         if not meta_path.exists():
             die(f"no snapshot named {from_snapshot!r}; run `agent-vm list` to see available snapshots")
@@ -1120,6 +1240,8 @@ def up_vm(
         source_dir = golden
 
     keep_flag = keep or vm.state.get("keep", False)
+    ram = ram or meta["ram"]
+    ensure_memory(name, ram, uses_gpu(os_name, gpu))
     if not (vm.dir / "storage").exists() or not keep_flag or fresh or from_snapshot:
         nocow_dir(vm.dir)
         clone_dir(source_dir, vm.dir / "storage")
@@ -1129,7 +1251,7 @@ def up_vm(
     start_vm(
         vm,
         os_name,
-        ram or meta["ram"],
+        ram,
         cpus or meta["cpus"],
         meta["disk"],
         None if keep_flag else ttl,
@@ -1156,9 +1278,11 @@ def down_vm(name: str, keep: bool = False) -> None:
     persist = keep or bool(vm.state.get("keep"))
     if persist:
         run_runtime("stop", "-t", "120", vm.container, capture_output=True)
-        run_runtime("rm", "-f", vm.container, capture_output=True)
-    else:
-        run_runtime("rm", "-f", "-t", "2", vm.container, capture_output=True)
+    grace = ["-t", "2"] if Path(runtime_bin()).name == "podman" else []
+    removed = run_runtime("rm", "-f", *grace, vm.container, capture_output=True, text=True)
+    if vm.running():
+        die(f"{name} is still running: {removed.stderr.strip()}")
+    if not persist:
         shutil.rmtree(vm.dir, ignore_errors=True)
 
 
@@ -1166,42 +1290,44 @@ def snapshot_save(name: str, tag: str, restart: bool = True, wait: float = 15.0)
     """Save a copy-on-write disk checkpoint of a VM for fast multi-case test resets.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     vm = Vm(name)
     if not vm.state or not (vm.dir / "storage").exists():
         die(f"no VM disk found for {name}")
-    was_running = vm.running()
-    if was_running:
-        run_runtime("stop", "-t", "120", vm.container, capture_output=True)
-        run_runtime("rm", "-f", vm.container, capture_output=True)
+    with vm.in_use():
+        was_running = vm.running()
+        if was_running:
+            run_runtime("stop", "-t", "120", vm.container, capture_output=True)
+            run_runtime("rm", "-f", vm.container, capture_output=True)
 
-    target = snapshots_dir() / tag
-    nocow_dir(target.parent)
-    shutil.rmtree(target, ignore_errors=True)
-    target.mkdir(parents=True, exist_ok=True)
-    clone_dir(vm.dir / "storage", target / "storage")
-    meta = {
-        "tag": tag,
-        "os": vm.os,
-        "ram": vm.state["ram"],
-        "cpus": vm.state["cpus"],
-        "disk": vm.state["disk"],
-        "source": name,
-        "created": time.strftime("%Y-%m-%d %H:%M"),
-    }
-    (target / "snapshot.json").write_text(json.dumps(meta, indent=2))
+        target = snapshots_dir() / path_segment(tag)
+        nocow_dir(target.parent)
+        shutil.rmtree(target, ignore_errors=True)
+        target.mkdir(parents=True, exist_ok=True)
+        clone_dir(vm.dir / "storage", target / "storage")
+        meta = {
+            "tag": tag,
+            "os": vm.os,
+            "ram": vm.state["ram"],
+            "cpus": vm.state["cpus"],
+            "disk": vm.state["disk"],
+            "source": name,
+            "created": time.strftime("%Y-%m-%d %H:%M"),
+        }
+        (target / "snapshot.json").write_text(json.dumps(meta, indent=2))
 
-    if was_running and restart:
-        start_vm(
-            vm,
-            vm.os,
-            vm.state["ram"],
-            vm.state["cpus"],
-            vm.state["disk"],
-            None if vm.state.get("keep") else 8.0,
-            gpu=vm.state.get("gpu"),
-        )
-        wait_ready(vm, wait)
+        if was_running and restart:
+            start_vm(
+                vm,
+                vm.os,
+                vm.state["ram"],
+                vm.state["cpus"],
+                vm.state["disk"],
+                None if vm.state.get("keep") else 8.0,
+                gpu=vm.state.get("gpu"),
+            )
+            wait_ready(vm, wait)
     return target
 
 
@@ -1211,7 +1337,7 @@ def snapshot_restore(name: str, tag: str, wait: float = 15.0) -> Vm:
     @agent gemini-4-neon
     @agent claude-opus-5-6
     """
-    snap = snapshots_dir() / tag
+    snap = snapshots_dir() / path_segment(tag)
     meta_path = snap / "snapshot.json"
     if not meta_path.exists():
         die(f"no snapshot named {tag!r}")
@@ -1219,19 +1345,20 @@ def snapshot_restore(name: str, tag: str, wait: float = 15.0) -> Vm:
     vm = Vm(name)
     if vm.external:
         die(f"{name} is run by {vm.unit or vm.ssh} and keeps its own disk")
-    run_runtime("stop", "-t", "120", vm.container, capture_output=True)
-    run_runtime("rm", "-f", vm.container, capture_output=True)
-    nocow_dir(vm.dir)
-    clone_dir(snap / "storage", vm.dir / "storage")
-    start_vm(
-        vm,
-        meta["os"],
-        vm.state.get("ram", meta["ram"]),
-        vm.state.get("cpus", meta["cpus"]),
-        meta["disk"],
-        None if vm.state.get("keep") else 8.0,
-        gpu=vm.state.get("gpu"),
-    )
+    with vm.in_use():
+        run_runtime("stop", "-t", "120", vm.container, capture_output=True)
+        run_runtime("rm", "-f", vm.container, capture_output=True)
+        nocow_dir(vm.dir)
+        clone_dir(snap / "storage", vm.dir / "storage")
+        start_vm(
+            vm,
+            meta["os"],
+            vm.state.get("ram", meta["ram"]),
+            vm.state.get("cpus", meta["cpus"]),
+            meta["disk"],
+            None if vm.state.get("keep") else 8.0,
+            gpu=vm.state.get("gpu"),
+        )
     wait_ready(vm, wait)
     return vm
 
@@ -1240,8 +1367,9 @@ def snapshot_delete(tag: str) -> None:
     """Delete a saved VM checkpoint.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
-    snap = snapshots_dir() / tag
+    snap = snapshots_dir() / path_segment(tag)
     if not snap.exists():
         die(f"no snapshot named {tag!r}")
     shutil.rmtree(snap)

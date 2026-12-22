@@ -41,6 +41,7 @@ Use the `agent-vm` MCP tools (`vm_up`, `vm_windows`, `vm_focus_window`, `vm_ui`,
 
 1. **Boot OSes in parallel, respecting host RAM.**
    Check `vm_doctor(as_json=True)` for the parallel VM budget (8G per VM). Boot `test-win`, `test-linux`, and `test-macos` concurrently with parallel `vm_up` calls (~10-20s total instead of 60s sequential), then copy installers in parallel. Tear down each VM as soon as its OS passes to free RAM immediately.
+   A VM that does not fit is refused with the numbers: tear another one down or pass a smaller `ram`.
 
 2. **Use `interactive_only` trees, `#element_index`, and `window` scoping.**
    - Call `vm_ui(name="w1", window="MyApp")` — it returns a compact list of interactive controls tagged `#1`, `#2`, ... plus a `snapshot_id` (e.g. `s1`).
@@ -106,6 +107,12 @@ Use the `agent-vm` MCP tools (`vm_up`, `vm_windows`, `vm_focus_window`, `vm_ui`,
 5. During long waits (downloads, builds, game startup), poll every 10-20s with `vm_screenshot` or `vm_wait_for` so a hidden dialog never stalls the run.
 6. Always run `vm_down` on throwaway VMs when done and report which OSes passed, what each level cannot see (e.g. Windows uses Mesa llvmpipe CPU OpenGL; macOS is x86_64 without Metal), and any screenshot/GIF evidence.
 
+## T3 Code's Device Panel
+
+`agent-vm hub` (token of 32+ characters in `AGENT_VM_HUB_TOKEN`, `127.0.0.1:4717`) lets T3 Code list, start, watch and stop VMs. Start VMs with T3 Code's `device_open` there, so the user can watch, and drive them with these tools by the device id it returns.
+
+While a hub runs it stops disposable VMs: the newest first when the host runs low on memory, any after 30 minutes without a viewer or command, all after 8 hours. A VM that is gone was stopped for one of these; start a new one. Use `keep=True` for state that must survive.
+
 ## Persistent and Remote Windows Machines
 
 `runs/<name>/state.json` can also name a machine `agent-vm` did not create. It keeps its own disk: never cloned, snapshotted, or deleted.
@@ -138,4 +145,5 @@ agent-vm snapshot restore installed w1
 agent-vm watch w1 --every 1 --seconds 15 --gif demo.gif --badge 'Windows 11'
 agent-vm run --os windows --desktop --copy src.tar='C:\ci\src.tar' -- 'tar -xf C:\ci\src.tar -C C:\ci; ...'
 agent-vm down w1
+AGENT_VM_HUB_TOKEN=... agent-vm hub [--host 127.0.0.1] [--port 4717]
 ```

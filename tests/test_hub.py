@@ -1,0 +1,583 @@
+"""Tests for the device hub over real sockets, with a stand-in container runtime and VNC server."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import socket
+import socketserver
+import struct
+import subprocess
+import threading
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import pytest
+import uvicorn
+from PIL import Image
+from websockets.exceptions import ConnectionClosed, InvalidStatus
+from websockets.sync.client import ClientConnection, connect
+
+from agent_vm import core, hub
+from agent_vm.display import DISPLAYS, LED_STATE
+from agent_vm.limits import GIB
+
+TOKEN = "t" * 40
+
+
+class Runtime:
+    """A container runtime that remembers which containers run and how they were started.
+
+    @agent claude-opus-5-6
+    """
+
+    def __init__(self) -> None:
+        self.running: dict[str, list[str]] = {}
+        self.calls: list[tuple[str, ...]] = []
+
+    def option(self, container: str, name: str) -> str:
+        return self.running[container][self.running[container].index(name) + 1]
+
+    def __call__(self, *args: str, **_: Any) -> subprocess.CompletedProcess[str]:
+        self.calls.append(args)
+        out = ""
+        if args[0] == "run":
+            self.running[args[args.index("--name") + 1]] = list(args)
+        elif args[0] in ("rm", "stop"):
+            self.running.pop(args[-1], None)
+        elif args[0] == "ps":
+            out = "\n".join(self.running)
+        elif args[0] == "stats":
+            out = "\n".join(f"{name} 1GiB / 4GiB" for name in args[4:])
+        elif args[:2] == ("inspect", "-f"):
+            out = str(args[-1] in self.running).lower()
+        elif args[0] == "inspect":
+            caps = {name: int(self.option(name, "--memory")) for name in args[1:]}
+            out = json.dumps([{"Name": f"/{n}", "Config": {"Env": []}, "HostConfig": {"Memory": m}} for n, m in caps.items()])
+        return subprocess.CompletedProcess(args, 0, out, "")
+
+
+class Screen(socketserver.ThreadingTCPServer):
+    """A VNC server that records pointer and key events.
+
+    Its screen is one colour, or noise that never stands still when `restless`; a `silent` one never even says hello.
+
+    @agent claude-opus-5-6
+    """
+
+    daemon_threads = True
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), self.Session)
+        self.width, self.height = 320, 200
+        self.silent = self.restless = False
+        self.open: set[Any] = set()
+        self.events: list[tuple[int, ...]] = []
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    class Session(socketserver.StreamRequestHandler):
+        def handle(self) -> None:
+            screen, read = self.server, self.rfile.read
+            screen.open.add(self)
+            try:
+                if screen.silent:
+                    read(1)
+                    return
+                self.wfile.write(b"RFB 003.008\n")
+                read(12)
+                self.wfile.write(b"\x01\x01")
+                read(1)
+                self.wfile.write(b"\0\0\0\0")
+                read(1)
+                self.wfile.write(struct.pack(">HH16xI", screen.width, screen.height, 4) + b"fake")
+                painted = False
+                while kind := read(1):
+                    if kind == b"\0":
+                        read(19)
+                    elif kind == b"\x02":
+                        read(4 * struct.unpack(">xH", read(3))[0])
+                        self.wfile.write(struct.pack(">BxHHHHHiB", 0, 1, 0, 0, 1, 1, LED_STATE, 0))
+                    elif kind == b"\x03":
+                        read(9)
+                        if screen.restless or not painted:
+                            painted = True
+                            size = screen.width * screen.height
+                            pixels = os.urandom(4 * size) if screen.restless else b"\x20\x40\x80\0" * size
+                            self.wfile.write(struct.pack(">BxHHHHHi", 0, 1, 0, 0, screen.width, screen.height, 0) + pixels)
+                    elif kind == b"\x04":
+                        screen.events.append(struct.unpack(">BxxI", read(7)))
+                    elif kind == b"\x05":
+                        screen.events.append(struct.unpack(">BHH", read(5)))
+            except (OSError, struct.error):
+                pass
+            finally:
+                screen.open.discard(self)
+
+    def hang_up(self) -> None:
+        for session in list(self.open):
+            session.connection.shutdown(socket.SHUT_RDWR)
+
+
+class Hub:
+    """The hub on a free port, and the requests T3 Code makes to it.
+
+    @agent claude-opus-5-6
+    """
+
+    def __init__(self, home: Path, runtime: Runtime, screen: Screen):
+        self.home, self.runtime, self.screen = home, runtime, screen
+        self.server = uvicorn.Server(
+            uvicorn.Config(hub.application(TOKEN), port=0, log_level="warning", timeout_graceful_shutdown=1)
+        )
+        self.thread = threading.Thread(target=self.server.run)
+        self.thread.start()
+        wait_until(lambda: self.server.started)
+        self.port = self.server.servers[0].sockets[0].getsockname()[1]
+
+    def request(self, path: str, body: Any = None, token: str = TOKEN, **headers: str) -> Any:
+        data = None if body is None else json.dumps(body).encode()
+        headers["Authorization"] = f"Bearer {token}"
+        return urlopen(Request(f"http://127.0.0.1:{self.port}{path}", data, headers), timeout=10)
+
+    def json(self, path: str, body: Any = None) -> Any:
+        with self.request(path, body) as response:
+            return json.load(response)
+
+    def boot(self, device: str) -> Any:
+        return self.json("/api/devices/boot", {"platform": "ios", "id": device, "name": "x"})
+
+    def shut_down(self, name: str) -> Any:
+        return self.json("/vendor/serve-sim/grid/api/shutdown", {"udid": name})
+
+    def booted(self) -> list[str]:
+        return [device["id"] for device in self.json("/api/devices")["simulators"] if device["booted"]]
+
+    def video(self, name: str, **headers: str) -> Any:
+        return self.request(f"/vendor/serve-sim/helper/{name}/stream.avcc", **headers)
+
+    def control(self, name: str, token: str = TOKEN) -> ClientConnection:
+        url = f"ws://127.0.0.1:{self.port}/vendor/serve-sim/helper/ws?device={name}"
+        return connect(url, additional_headers={"Authorization": f"Bearer {token}"})
+
+    def events(self) -> list[tuple[int, ...]]:
+        time.sleep(0.25)
+        seen, self.screen.events = self.screen.events, []
+        return seen
+
+
+def wait_until(done: Callable[[], bool]) -> None:
+    """Wait at most 5 seconds for a condition.
+
+    @agent claude-opus-5-6
+    """
+    deadline = time.monotonic() + 5
+    while not done():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
+
+
+def chunk(video: Any) -> tuple[int, bytes]:
+    """Read one tagged chunk of an AVCC stream.
+
+    @agent claude-opus-5-6
+    """
+    size, tag = struct.unpack(">IB", video.read(5))
+    return tag, video.read(size - 1)
+
+
+def message(tag: int, **body: Any) -> bytes:
+    """Build one input message as T3 Code's viewer sends it.
+
+    @agent claude-opus-5-6
+    """
+    return bytes([tag]) + json.dumps(body).encode()
+
+
+@pytest.fixture
+def live(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Hub]:
+    """A running hub with a 3 GB Linux image on a host with plenty of memory.
+
+    @agent claude-opus-5-6
+    """
+    golden = tmp_path / "golden" / "linux"
+    golden.mkdir(parents=True)
+    (golden / "golden.json").write_text(json.dumps({"os": "linux", "ram": "3G", "cpus": "2", "disk": "40G"}))
+    runtime, screen, exists = Runtime(), Screen(), Path.exists
+    monkeypatch.setattr(Path, "exists", lambda path, **options: str(path) == "/dev/kvm" or exists(path, **options))
+    monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
+    monkeypatch.setenv("AGENT_VM_RUNTIME", "docker")
+    monkeypatch.setattr(core, "run_runtime", runtime)
+    monkeypatch.setattr(core, "has_dri_gpu", lambda: False)
+    monkeypatch.setattr(core, "free_port", lambda: screen.server_address[1])
+    monkeypatch.setattr(core, "wait_ready", lambda vm, minutes: None)
+    monkeypatch.setattr(core, "host_memory", lambda: (30 * GIB, 32 * GIB))
+    monkeypatch.setattr(hub, "capture_image", lambda vm: Image.new("RGB", (320, 200), "teal"))
+    monkeypatch.setattr(hub, "STOPPED", {})
+    running = Hub(tmp_path, runtime, screen)
+    yield running
+    running.server.should_exit = True
+    running.thread.join(10)
+    screen.shutdown()
+    screen.server_close()
+
+
+def test_a_vm_is_booted_watched_and_shut_down(live: Hub) -> None:
+    """Verify the whole life of a disposable VM, and that its container is capped and first in line for the OOM killer.
+
+    @agent claude-opus-5-6
+    """
+    [image] = live.json("/api/devices")["simulators"]
+    assert (image["id"], image["platform"], image["os"], image["booted"]) == ("new-linux", "ios", "linux", False)
+    assert live.boot("new-linux") == {"ok": True, "id": "linux-1"}
+    assert live.booted() == ["linux-1"]
+    tool = live.json("/api/devices")["simulators"][1]["agentTool"]
+    assert tool["command"] == "agent-vm" and "agent-vm exec linux-1 '<command>'  # sh as root" in tool["guide"]
+    assert live.boot("linux-1") == {"ok": True, "id": "linux-1"}
+    assert live.runtime.option("vm-linux-1", "--memory") == str(4 * GIB)
+    assert live.runtime.option("vm-linux-1", "--memory-swap") == str(4 * GIB)
+    assert live.runtime.option("vm-linux-1", "--oom-score-adj") == "1000"
+
+    with live.video("linux-1") as video:
+        tag, jpeg = chunk(video)
+        assert tag == hub.SEED
+        assert Image.open(io.BytesIO(jpeg)).size == (320, 200)
+        assert live.shut_down("linux-1") == {"ok": True}
+        live.screen.hang_up()
+        while (last := chunk(video))[0] != hub.END:
+            pass
+        assert json.loads(last[1]) == {"reason": "shut down"}
+
+    assert not (live.home / "runs" / "linux-1").exists()
+    assert live.booted() == []
+    with live.video("linux-1") as video:
+        assert chunk(video) == (hub.END, b'{"reason": "shut down"}')
+    assert live.boot("new-linux") == {"ok": True, "id": "linux-2"}
+
+
+def test_a_vm_that_could_exhaust_the_host_is_not_started(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify the refusal reaches the caller, counts what the first VM may still take, and leaves nothing behind.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setattr(core, "host_memory", lambda: (8 * GIB, 32 * GIB))
+    assert live.boot("new-linux")["ok"]
+    refused = live.boot("new-linux")
+    assert refused["ok"] is False
+    assert refused["error"].startswith("not enough free memory to start linux-2: it can use up to 4.0 GiB")
+    assert refused["error"].endswith("only 8.0 GiB is free, 3.0 GiB of it promised to running VMs")
+    assert list(live.runtime.running) == ["vm-linux-1"]
+    assert not (live.home / "runs" / "linux-2").exists()
+
+
+def test_viewers_that_leave_at_any_moment_close_the_vnc_connection(live: Hub) -> None:
+    """Verify the last viewer takes the VNC connection along, however early it goes, and an earlier one does not.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    avcc, mjpeg = (f"/vendor/serve-sim/helper/linux-1/stream.{kind}" for kind in ("avcc", "mjpeg"))
+    upgrade = ("Connection: Upgrade", "Upgrade: websocket", "Sec-WebSocket-Version: 13", "Sec-WebSocket-Key: " + "A" * 22 + "==")
+
+    def leave_after(seconds: float, path: str, *headers: str) -> None:
+        with socket.socket() as viewer:
+            viewer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            viewer.connect(("127.0.0.1", live.port))
+            lines = [f"GET {path} HTTP/1.1", "Host: hub", f"Authorization: Bearer {TOKEN}", *headers]
+            viewer.sendall("\r\n".join([*lines, "", ""]).encode())
+            time.sleep(seconds)
+
+    for seconds in (0, 0.001, 0.003, 0.01, 0.03, 0.1):
+        leave_after(seconds, avcc)
+        leave_after(seconds, mjpeg)
+        leave_after(seconds, "/vendor/serve-sim/helper/ws?device=linux-1", *upgrade)
+    wait_until(lambda: not DISPLAYS and not live.screen.open)
+
+    with live.video("linux-1") as staying:
+        chunk(staying)
+        leave_after(0.1, mjpeg)
+        with live.control("linux-1") as viewer:
+            viewer.recv()
+        assert len(live.screen.open) == 1
+        assert DISPLAYS["linux-1"].viewers == 1
+    wait_until(lambda: not DISPLAYS and not live.screen.open)
+
+    live.screen.silent = True
+    leave_after(0.1, avcc)
+    wait_until(lambda: not DISPLAYS and not live.screen.open)
+
+    live.screen.silent, live.screen.restless = False, True
+    live.screen.width, live.screen.height = 1280, 800
+    leave_after(1.5, avcc)
+    wait_until(lambda: not DISPLAYS and not live.screen.open)
+
+
+def test_input_becomes_mouse_and_keys(live: Hub) -> None:
+    """Verify taps, holds, drags, the wheel, shifted keys and pasted text, and that nothing stays pressed.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    x, y = round(0.5 * 319), round(0.5 * 199)
+    with live.control("linux-1") as viewer:
+        assert json.loads(viewer.recv()[1:]) == {"width": 320, "height": 200, "orientation": "landscape_left"}
+        assert viewer.recv() == bytes([hub.INPUT_ADMITTED])
+        for broken in (b"", b"\x03", b"\x03{}", b"\x03[1]", b"\x03not json", b"\xff{}", message(hub.KEY, type="down", usage=9999)):
+            viewer.send(broken)
+        assert live.events() == []
+
+        viewer.send(message(hub.TOUCH, type="begin", x=0.5, y=0.5))
+        viewer.send(message(hub.TOUCH, type="end", x=0.5, y=0.5))
+        assert live.events() == [(0, x, y), (hub.LEFT, x, y), (0, x, y)]
+
+        viewer.send(message(hub.TOUCH, type="begin", x=0.5, y=0.5))
+        time.sleep(0.6)
+        viewer.send(message(hub.TOUCH, type="end", x=0.5, y=0.5))
+        assert live.events()[1:] == [(hub.RIGHT, x, y), (0, x, y)]
+
+        viewer.send(message(hub.TOUCH, type="begin", x=0, y=0))
+        viewer.send(message(hub.TOUCH, type="move", x=0.5, y=0.5))
+        viewer.send(message(hub.TOUCH, type="end", x=7, y=1))
+        assert live.events()[1:] == [(hub.LEFT, 0, 0), (hub.LEFT, x, y), (0, 319, 199)]
+
+        viewer.send(message(hub.SCROLL, x=0.5, y=0.5, dx=0, dy=0.5))
+        assert live.events() == [(hub.WHEEL_DOWN, x, y), (0, x, y)] * 2
+
+        viewer.send(message(hub.PASTE, requestId=3, text="aB!\n"))
+        assert json.loads(viewer.recv()[1:]) == {"requestId": 3, "ok": True}
+        a, b, one = ord("a"), ord("b"), ord("1")
+        assert live.events() == [
+            *((1, a), (0, a)),
+            *((1, hub.SHIFT), (1, b), (0, b), (0, hub.SHIFT)),
+            *((1, hub.SHIFT), (1, one), (0, one), (0, hub.SHIFT)),
+            *((1, hub.RETURN), (0, hub.RETURN)),
+        ]
+        viewer.send(message(hub.PASTE, requestId=4, text="ä\u0130"))
+        assert json.loads(viewer.recv()[1:]) == {"requestId": 4, "ok": False}
+
+        with live.video("linux-1", **{"User-Agent": "Mozilla/5.0 (Linux; Android 16) Mobile Safari/537.36"}) as phone:
+            chunk(phone)
+            viewer.send(message(hub.TOUCH, type="begin", x=0.5, y=0.75))
+            viewer.send(message(hub.TOUCH, type="move", x=0.5, y=0.5))
+            viewer.send(message(hub.TOUCH, type="end", x=0.5, y=0.5))
+            assert live.events()[1:] == [(hub.WHEEL_DOWN, x, 149), (0, x, 149)]
+
+            viewer.send(message(hub.KEY, type="down", usage=0xE1))
+            assert live.events() == [(1, hub.SHIFT)]
+            viewer.close()
+            assert live.events() == [(0, hub.SHIFT)]
+
+
+def test_low_memory_stops_the_newest_vm_and_says_why(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify the check takes disposable VMs one by one, tells their viewers, and never a kept one.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    live.boot("new-linux")
+    core.up_vm("mine", os_name="linux", keep=True)
+    for age, name in enumerate(("mine", "linux-2", "linux-1")):
+        started = time.time() - 60 * age
+        os.utime(live.home / "runs" / name / "state.json", (started, started))
+    monkeypatch.setattr(core, "host_memory", lambda: (GIB // 2, 32 * GIB))
+
+    with live.video("linux-2") as video, live.control("linux-2") as viewer:
+        chunk(video)
+        hub.stop_due()
+        live.screen.hang_up()
+        while (last := chunk(video))[0] != hub.END:
+            pass
+        reason = "stopped because its host ran low on memory (0.5 GiB free)"
+        assert json.loads(last[1]) == {"reason": reason}
+        with pytest.raises(ConnectionClosed) as closed:
+            while True:
+                viewer.recv()
+        assert (closed.value.rcvd.code, closed.value.rcvd.reason) == (4001, reason)
+    assert list(live.runtime.running) == ["vm-linux-1", "vm-mine"]
+    assert live.shut_down("linux-2") == {"ok": True}
+    assert hub.STOPPED["linux-2"] == reason
+    hub.stop_due()
+    hub.stop_due()
+    assert list(live.runtime.running) == ["vm-mine"]
+
+
+def test_a_vm_counts_as_booted_once_its_desktop_shows(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify a start waits through the black screen and the lone panel that come first.
+
+    @agent claude-opus-5-6
+    """
+    black, panel = Image.new("RGB", (320, 200)), Image.new("RGB", (320, 200))
+    panel.paste("grey", (0, 0, 320, 10))
+    screens = [black, panel, Image.new("RGB", (320, 200), "darkgreen")]
+    monkeypatch.setattr(hub, "capture_image", lambda vm: screens.pop(0))
+    assert live.boot("new-linux") == {"ok": True, "id": "linux-1"}
+    assert screens == []
+
+
+def test_a_slow_start_is_announced_and_goes_on(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify the hub answers before T3 Code gives up, and that the VM is there to open afterwards.
+
+    @agent claude-opus-5-6
+    """
+    ready = threading.Event()
+    monkeypatch.setattr(hub, "BOOT_SECONDS", 0.2)
+    monkeypatch.setattr(core, "wait_ready", lambda vm, minutes: ready.wait(5))
+    slow = live.boot("new-linux")
+    assert slow["ok"] is False and "still starting" in slow["error"]
+    assert live.booted() == ["linux-1"]
+    ready.set()
+    assert live.boot("linux-1") == {"ok": True, "id": "linux-1"}
+
+
+def test_a_vm_that_was_stopped_can_come_back(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify a slow shutdown holds back the next start, and a VM started outside the hub is shown and guarded again.
+
+    @agent claude-opus-5-6
+    """
+    core.up_vm("mine", os_name="linux", keep=True)
+    live.boot("new-linux")
+    assert live.shut_down("linux-1") == {"ok": True}
+    down, off = core.down_vm, threading.Event()
+    monkeypatch.setattr(core, "down_vm", lambda name: off.wait(5) and down(name))
+    stopping = threading.Thread(target=live.shut_down, args=("mine",))
+    stopping.start()
+    wait_until(lambda: live.booted() == [])
+    assert live.boot("mine") == {"ok": False, "error": "mine is still shutting down; try again in a moment"}
+    off.set()
+    stopping.join()
+
+    core.up_vm("mine")
+    core.up_vm("linux-1", os_name="linux")
+    assert live.booted() == ["linux-1", "mine"]
+    assert live.boot("mine") == {"ok": True, "id": "mine"}
+    monkeypatch.setattr(core, "host_memory", lambda: (GIB // 2, 32 * GIB))
+    hub.stop_due()
+    assert live.booted() == ["mine"]
+
+
+def test_a_vm_in_use_does_not_count_as_unused(live: Hub) -> None:
+    """Verify a viewer and a running guest command both keep a VM, which is due 30 minutes after the last of them.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    vm = core.Vm("linux-1")
+
+    def age(minutes: float) -> None:
+        then = time.time() - 60 * minutes
+        for path in (vm.dir / "state.json", *(vm.dir / "ctl").glob("*.lock")):
+            os.utime(path, (then, then))
+
+    age(31)
+    with vm.in_use():
+        hub.stop_due()
+    with (vm.dir / "ctl" / "qga.lock").open("w") as command:
+        core.fcntl.flock(command, core.fcntl.LOCK_EX)
+        age(31)
+        hub.stop_due()
+    age(31)
+    with live.video("linux-1") as video:
+        chunk(video)
+        age(31)
+        hub.stop_due()
+    wait_until(lambda: not DISPLAYS)
+    assert time.time() - vm.last_used() < 5
+    age(29)
+    hub.stop_due()
+    assert live.booted() == ["linux-1"]
+    age(31)
+    hub.stop_due()
+    assert live.booted() == []
+    assert hub.STOPPED == {"linux-1": "stopped after 30 minutes without use"}
+
+
+def test_a_vm_stays_while_its_snapshot_is_saved_or_restored(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify another VM's start does not clean up one that is off only because its disk is being copied.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    clone, copies = core.clone_dir, []
+
+    def slow(source: Path, target: Path) -> None:
+        clone(source, target)
+        copies.append(target)
+        if target.parent.name in ("signed-in", "linux-1"):
+            assert live.boot("new-linux")["ok"]
+
+    monkeypatch.setattr(core, "clone_dir", slow)
+    core.snapshot_save("linux-1", "signed-in")
+    core.snapshot_restore("linux-1", "signed-in")
+    assert len(copies) == 4
+    assert live.booted() == ["linux-1", "linux-2", "linux-3"]
+    assert (live.home / "runs" / "linux-1" / "storage" / "golden.json").exists()
+
+
+def test_nothing_answers_without_the_token(live: Hub) -> None:
+    """Verify every kind of endpoint is closed to a caller with another token.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    for path in ("/api/devices", "/vendor/serve-sim/helper/linux-1/stream.avcc", "/vendor/serve-sim/api/screenshot", "/mcp"):
+        for token in ("", "x" * 40, "tökén"):
+            with pytest.raises(HTTPError) as refused:
+                live.request(path, token=token)
+            assert refused.value.code == 401
+    with pytest.raises(InvalidStatus), live.control("linux-1", token="x" * 40):
+        pass
+    assert not live.screen.open
+
+
+def test_names_cannot_leave_their_folder(live: Hub) -> None:
+    """Verify device, VM and snapshot names are single path segments of something that exists.
+
+    @agent claude-opus-5-6
+    """
+    outside = live.home / "elsewhere"
+    outside.mkdir()
+    (outside / "state.json").write_text(json.dumps({"os": "linux", "ports": {"vnc": 1}}))
+    (outside / "snapshot.json").write_text(json.dumps({"os": "linux", "tag": "x"}))
+    for device in ("../elsewhere", "new-../../elsewhere", "from-../elsewhere", "from-", "new-plan9", "..", ""):
+        assert live.boot(device)["ok"] is False
+    assert live.shut_down("../elsewhere")["ok"] is False
+    for name in ("..", "..%2Felsewhere", "nobody"):
+        with pytest.raises(HTTPError) as missing:
+            live.video(name)
+        assert missing.value.code == 404
+    for call in (
+        lambda: core.Vm("../elsewhere"),
+        lambda: core.snapshot_delete("../elsewhere"),
+        lambda: core.up_vm("w1", from_snapshot="../elsewhere"),
+    ):
+        with pytest.raises(SystemExit):
+            call()
+    assert outside.exists()
+    assert live.runtime.running == {}
+
+
+def test_a_container_that_does_not_stop_keeps_its_disk(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify `docker rm` gets no option it lacks, and that a VM which still runs is reported and not deleted.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    stubborn = live.runtime.running["vm-linux-1"]
+
+    def refuse(*args: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if args[0] == "rm":
+            return subprocess.CompletedProcess(args, 1, "", "device or resource busy")
+        return live.runtime(*args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(core, "run_runtime", refuse)
+        assert live.shut_down("linux-1") == {"ok": False, "error": "linux-1 is still running: device or resource busy"}
+    assert live.runtime.running == {"vm-linux-1": stubborn}
+    assert live.booted() == ["linux-1"]
+    assert live.shut_down("linux-1") == {"ok": True}
+    assert live.runtime.calls[-2:] == [("rm", "-f", "vm-linux-1"), ("inspect", "-f", "{{.State.Running}}", "vm-linux-1")]
+    assert live.booted() == []
