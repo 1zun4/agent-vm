@@ -105,7 +105,7 @@ def pointer(vm: Vm, x: float, y: float, buttons: list[str] | tuple[str, ...] = (
                 time.sleep(0.06)
             ch.call("input-send-event", events=[{"type": "btn", "data": {"button": button, "down": True}}])
             if down_up:
-                time.sleep(0.05)
+                time.sleep(0.15)
                 ch.call("input-send-event", events=[{"type": "btn", "data": {"button": button, "down": False}}])
 
 

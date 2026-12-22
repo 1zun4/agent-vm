@@ -6,6 +6,7 @@ import base64
 import json
 import shlex
 import time
+import zlib
 from dataclasses import dataclass, field
 from typing import Any, Self
 
@@ -351,23 +352,23 @@ function Handle-Input($req) {
 }
 
 function Handle-Screenshot($req) {
+    $path = "$dir\screen-$([guid]::NewGuid().ToString('N')).$(if ($req.jpeg) { 'jpg' } else { 'png' })"
     $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
     $bitmap = New-Object System.Drawing.Bitmap $area.Width, $area.Height
     $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
     try {
         $graphics.CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
         $format = if ($req.jpeg) { [System.Drawing.Imaging.ImageFormat]::Jpeg } else { [System.Drawing.Imaging.ImageFormat]::Png }
-        $bitmap.Save("$dir\screen.img", $format)
+        $bitmap.Save($path, $format)
     } finally {
         $graphics.Dispose()
         $bitmap.Dispose()
     }
-    return @{ ok = $true; path = "$dir\screen.img" }
+    return @{ ok = $true; path = $path }
 }
 
-$dir = 'C:\ProgramData\vm-ui-v2'
 New-Item -ItemType Directory -Force $dir | Out-Null
-[IO.File]::WriteAllText("$dir\ready", "2")
+[IO.File]::WriteAllText("$dir\ready", "")
 $used = Get-Date
 while (((Get-Date) - $used).TotalMinutes -lt 10) {
     $request = Get-ChildItem "$dir\req-*" -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -378,7 +379,7 @@ while (((Get-Date) - $used).TotalMinutes -lt 10) {
         $rawReq = (New-Object IO.StreamReader $claimed).ReadToEnd()
         $claimed.Dispose()
         $used = Get-Date
-        Get-ChildItem "$dir\resp-*" | Where-Object LastWriteTime -lt (Get-Date).AddMinutes(-1) | Remove-Item -ErrorAction SilentlyContinue
+        Get-ChildItem "$dir\*-*" | Where-Object LastWriteTime -lt (Get-Date).AddMinutes(-1) | Remove-Item -ErrorAction SilentlyContinue
         try {
             $reqObj = if ($rawReq.Trim().StartsWith("{")) { $rawReq | ConvertFrom-Json } else { @{ op = "tree" } }
             $op = [string]$reqObj.op
@@ -900,12 +901,13 @@ def is_interactive_element(el: dict[str, Any]) -> bool:
 def _windows_rpc(vm: Vm, payload: dict[str, Any]) -> dict[str, Any]:
     """Send a JSON RPC request to the resident Windows UIA v2 helper, launching it lazily.
 
-    The request is written once, however long the pickup takes: a repeated one would type or click twice.
+    The request is written once, however long the pickup takes: a repeated one would type or click twice. The folder is
+    named after the helper's code, so a helper left running by another version is never asked.
 
     @agent gemini-4-neon
     @agent claude-opus-5-6
     """
-    folder = "C:\\ProgramData\\vm-ui-v2"
+    folder = f"C:\\ProgramData\\vm-ui-{zlib.crc32(WINDOWS_UI_HELPER.encode()):08x}"
     request = f"{folder}\\req-{time.time_ns()}"
     raw_req = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     sent = False
@@ -927,7 +929,7 @@ def _windows_rpc(vm: Vm, payload: dict[str, Any]) -> dict[str, Any]:
                 die("the Windows UI helper stopped answering")
             time.sleep(0.04)
         if patience == 2.0:
-            desktop_exec(vm, WINDOWS_UI_HELPER, detach=True)
+            desktop_exec(vm, f"$dir = '{folder}'\n{WINDOWS_UI_HELPER}", detach=True)
             ready_deadline = time.time() + 25.0
             while time.time() < ready_deadline:
                 if guest_file_exists(vm, f"{folder}\\ready"):
@@ -943,7 +945,11 @@ def capture_desktop(vm: Vm) -> bytes:
     @agent claude-opus-5-6
     """
     res = _windows_rpc(vm, {"op": "screenshot", "jpeg": bool(vm.ssh)})
-    data = read_guest(vm, res["path"]) if res.get("ok") else None
+    data = None
+    for _ in range(20 if res.get("ok") else 0):
+        if data := read_guest(vm, res["path"]):
+            break
+        time.sleep(0.1)
     if not data:
         die(f"capturing the desktop failed: {res.get('error', 'no image')}")
     return data
