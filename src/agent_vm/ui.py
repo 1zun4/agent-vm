@@ -368,6 +368,8 @@ function Handle-Screenshot($req) {
 }
 
 New-Item -ItemType Directory -Force $dir | Out-Null
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+icacls $dir /inheritance:r /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*${me}:(OI)(CI)F" | Out-Null
 [IO.File]::WriteAllText("$dir\ready", "")
 $used = Get-Date
 while (((Get-Date) - $used).TotalMinutes -lt 10) {
