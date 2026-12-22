@@ -106,6 +106,14 @@ Use the `agent-vm` MCP tools (`vm_up`, `vm_windows`, `vm_focus_window`, `vm_ui`,
 5. During long waits (downloads, builds, game startup), poll every 10-20s with `vm_screenshot` or `vm_wait_for` so a hidden dialog never stalls the run.
 6. Always run `vm_down` on throwaway VMs when done and report which OSes passed, what each level cannot see (e.g. Windows uses Mesa llvmpipe CPU OpenGL; macOS is x86_64 without Metal), and any screenshot/GIF evidence.
 
+## Persistent and Remote Windows Machines
+
+`runs/<name>/state.json` can also name a machine `agent-vm` did not create. It keeps its own disk: never cloned, snapshotted, or deleted.
+
+- **Local QEMU run by a systemd user unit:** `{"os": "windows", "unit": "desk.service", "user": "Ada"}`. The unit serves QMP and the guest agent on `runs/<name>/ctl/qmp.sock` and `qga.sock`. `vm_up` / `vm_down` start and stop the unit.
+- **Windows on another host:** `{"os": "windows", "ssh": "Ada@desk", "user": "Ada"}`. Needs OpenSSH with key login for an administrator who is signed in to the desktop. `vm_up` / `vm_down` are refused; start it where it runs.
+- `user` replaces `ci` in `$env:CI_HOME` and for `desktop=True`. Screenshots are taken inside Windows and show the primary monitor; the secure desktop (UAC, lock screen) is not visible.
+
 ## CLI Quick Reference
 
 ```sh

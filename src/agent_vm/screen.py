@@ -17,6 +17,7 @@ from pathlib import Path
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from .core import Vm, qmp, shots_dir
+from .ui import capture_desktop
 
 SIZES: dict[str, tuple[int, int]] = {}
 LAST_THUMB: dict[str, Image.Image] = {}
@@ -87,8 +88,16 @@ def vnc_capture_image(port: int) -> Image.Image:
 def capture_image(vm: Vm) -> Image.Image:
     """Capture the current VM screen as a Pillow RGB Image (QMP PPM/PNG with VNC fallback).
 
+    External VMs render into a GL window, a passed-through GPU or on another host, so the guest captures those.
+
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
+    if vm.external:
+        with Image.open(io.BytesIO(capture_desktop(vm))) as loaded:
+            img = loaded.convert("RGB")
+        SIZES[vm.name] = img.size
+        return img
     stamp = f"{os.getpid()}-{time.time_ns()}"
     ctl = vm.dir / "ctl"
     img: Image.Image | None = None

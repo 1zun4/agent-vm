@@ -17,6 +17,8 @@ import time
 from pathlib import Path
 from typing import Any, Self
 
+from . import remote
+
 OS_SPECS: dict[str, dict[str, Any]] = {
     "windows": {
         "image": "docker.io/dockurr/windows",
@@ -228,6 +230,14 @@ def run_runtime(*args: str, check: bool = False, **kwargs: Any) -> subprocess.Co
     return subprocess.run([runtime_bin(), *args], check=check, **kwargs)
 
 
+def systemctl(*args: str) -> subprocess.CompletedProcess[str]:
+    """Run `systemctl --user`.
+
+    @agent claude-opus-5-6
+    """
+    return subprocess.run(["systemctl", "--user", *args], check=False, capture_output=True, text=True)
+
+
 def die(message: str) -> None:
     """Exit with a formatted agent-vm error message.
 
@@ -311,7 +321,11 @@ def download(url: str, dest: Path) -> Path:
 class Vm:
     """Represents a named VM instance and its on-disk runtime state.
 
+    A VM whose state names a systemd user `unit` is persistent and run by that unit instead of a container. One
+    whose state names an `ssh` target is a Windows machine on another host, reached over SSH only.
+
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
 
     def __init__(self, name: str):
@@ -326,6 +340,22 @@ class Vm:
         return str(self.state["os"])
 
     @property
+    def unit(self) -> str | None:
+        return self.state.get("unit")
+
+    @property
+    def ssh(self) -> str | None:
+        return self.state.get("ssh")
+
+    @property
+    def external(self) -> bool:
+        return bool(self.unit or self.ssh)
+
+    @property
+    def user(self) -> str:
+        return str(self.state.get("user", "ci"))
+
+    @property
     def shared_dir(self) -> Path:
         return self.dir / "shared"
 
@@ -334,6 +364,10 @@ class Vm:
         (self.dir / "state.json").write_text(json.dumps(self.state, indent=2))
 
     def running(self) -> bool:
+        if self.unit:
+            return systemctl("is-active", self.unit).returncode == 0
+        if self.ssh:
+            return guest_ready(self)
         out = run_runtime("inspect", "-f", "{{.State.Running}}", self.container, capture_output=True, text=True)
         return out.stdout.strip() == "true"
 
@@ -441,10 +475,11 @@ class Channel:
     """JSON-line RPC channel over a QMP or QGA Unix socket.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
 
-    def __init__(self, path: Path, timeout: float = 30):
-        self.sock = connect_unix(path, timeout)
+    def __init__(self, path: Path | socket.socket, timeout: float = 30):
+        self.sock = connect_unix(path, timeout) if isinstance(path, Path) else path
         self.buf = b""
         self.lock: Any = None
 
@@ -486,6 +521,48 @@ class Channel:
         self.close()
 
 
+REMOTE_CHANNELS: dict[str, SshChannel] = {}
+
+
+class SshChannel(Channel):
+    """Guest agent channel over SSH that stays open between uses and reconnects after a failure.
+
+    @agent claude-opus-5-6
+    """
+
+    def __init__(self, vm: Vm):
+        super().__init__(remote.connect(str(vm.ssh)))
+        self.name = vm.name
+        self.sock.settimeout(20)
+        self.read()
+
+    def __exit__(self, kind: type[BaseException] | None, *_: object) -> None:
+        if kind is not None and not issubclass(kind, RuntimeError):
+            REMOTE_CHANNELS.pop(self.name, None)
+            self.sock.close()
+        if self.lock is not None:
+            self.lock.close()
+            self.lock = None
+
+
+def ssh_agent(vm: Vm, timeout: float) -> SshChannel:
+    """Return the exclusively locked guest agent channel of a machine reached over SSH.
+
+    @agent claude-opus-5-6
+    """
+    (vm.dir / "ctl").mkdir(parents=True, exist_ok=True)
+    lock = (vm.dir / "ctl" / "qga.lock").open("w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        ch = REMOTE_CHANNELS.get(vm.name) or REMOTE_CHANNELS.setdefault(vm.name, SshChannel(vm))
+    except Exception:
+        lock.close()
+        raise
+    ch.lock = lock
+    ch.sock.settimeout(max(timeout, 20))
+    return ch
+
+
 def qmp(vm: Vm, timeout: float = 30) -> Channel:
     """Open an exclusively locked QMP control channel to the VM.
 
@@ -508,7 +585,10 @@ def qga(vm: Vm, timeout: float = 30) -> Channel:
     """Open an exclusively locked, synced QEMU Guest Agent channel to the VM.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
+    if vm.ssh:
+        return ssh_agent(vm, timeout)
     lock = (vm.dir / "ctl" / "qga.lock").open("w")
     fcntl.flock(lock, fcntl.LOCK_EX)
     try:
@@ -625,12 +705,14 @@ def wait_ready(vm: Vm, minutes: float, marker: str | None = None) -> None:
     """Wait until the VM guest responds (and an optional marker file or desktop session is ready).
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     deadline = time.time() + minutes * 60
     poll_interval = 2.0 if marker is None else 10.0
     while time.time() < deadline:
         if not vm.running():
-            die(f"{vm.container} stopped; see `{runtime_bin()} logs {vm.container}`")
+            logs = f"journalctl --user -u {vm.unit}" if vm.unit else f"{runtime_bin()} logs {vm.container}"
+            die(f"{vm.name} stopped; see `{logs}`")
         if guest_ready(vm):
             if marker is not None:
                 if guest_file_exists(vm, marker):
@@ -689,9 +771,10 @@ def guest_command(
     """Build the guest binary and argument vector for QGA execution.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     if vm.os == "windows":
-        prefix = "$env:CI_HOME = 'C:\\Users\\ci'; "
+        prefix = f"$env:CI_HOME = 'C:\\Users\\{vm.user}'; "
         if cwd:
             prefix += f"Set-Location -LiteralPath '{cwd}'; "
         return "powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", prefix + command]
@@ -773,6 +856,7 @@ def desktop_exec(
     """Run a command as user `ci` inside the logged-in graphical desktop session.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     if vm.os == "macos":
         if cwd:
@@ -808,7 +892,7 @@ def desktop_exec(
     register = (
         f"$a = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "
         f"'--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{folder}\\run.ps1\"'; "
-        f"$p = New-ScheduledTaskPrincipal -UserId 'ci' -LogonType Interactive -RunLevel Highest; "
+        f"$p = New-ScheduledTaskPrincipal -UserId '{vm.user}' -LogonType Interactive -RunLevel Highest; "
         f"$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -AllowStartIfOnBatteries; "
         f"Register-ScheduledTask -TaskName '{job}' -Action $a -Principal $p -Settings $s -Force | Out-Null; "
         f"Start-ScheduledTask -TaskName '{job}'; Start-Sleep -Milliseconds 600; "
@@ -934,7 +1018,10 @@ def format_view(vm: Vm) -> str:
     """Format web viewer, VNC, RDP, SSH, and shared folder details for a VM.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
+    if vm.external:
+        return f"{vm.name} ({vm.os}): " + (f"run by {vm.unit}" if vm.unit else f"ssh {vm.ssh}")
     ports = vm.state["ports"]
     parts = [
         f"{vm.name} ({vm.os}): http://127.0.0.1:{ports['web']}/",
@@ -951,10 +1038,13 @@ def sweep_stopped() -> None:
     """Clean up stopped throwaway VM directories.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     for state in runs_dir().glob("*/state.json"):
         vm = Vm(state.parent.name)
-        if not vm.state.get("keep") and not vm.name.startswith("build-") and not vm.running():
+        if vm.external or vm.state.get("keep") or vm.name.startswith("build-"):
+            continue
+        if not vm.running():
             run_runtime("rm", "-f", vm.container, capture_output=True)
             shutil.rmtree(vm.dir, ignore_errors=True)
 
@@ -974,10 +1064,21 @@ def up_vm(
     """Boot a VM from a golden image or saved snapshot and wait until its guest agent responds.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     vm = Vm(name)
     if vm.running():
         die(f"{name} is already running; inspect with `agent-vm view {name}`")
+    if vm.ssh:
+        die(f"{name} does not answer at {vm.ssh}; start it on its own host")
+    if vm.unit:
+        if fresh or from_snapshot:
+            die(f"{name} is run by {vm.unit} and keeps its own disk")
+        started = systemctl("start", vm.unit)
+        if started.returncode != 0:
+            die(f"starting {vm.unit} failed: {started.stderr.strip()}")
+        wait_ready(vm, wait)
+        return vm
 
     source_dir: Path | None = None
     meta: dict[str, Any] = {}
@@ -1027,8 +1128,14 @@ def down_vm(name: str, keep: bool = False) -> None:
     Throwaway VMs stop immediately since their disk is discarded; kept VMs get a graceful shutdown.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     vm = Vm(name)
+    if vm.ssh:
+        die(f"{name} runs on another host; stop it there")
+    if vm.unit:
+        systemctl("stop", vm.unit)
+        return
     persist = keep or bool(vm.state.get("keep"))
     if persist:
         run_runtime("stop", "-t", "120", vm.container, capture_output=True)
@@ -1085,6 +1192,7 @@ def snapshot_restore(name: str, tag: str, wait: float = 15.0) -> Vm:
     """Reset an existing VM's disk back to a saved checkpoint and boot it.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     snap = snapshots_dir() / tag
     meta_path = snap / "snapshot.json"
@@ -1092,6 +1200,8 @@ def snapshot_restore(name: str, tag: str, wait: float = 15.0) -> Vm:
         die(f"no snapshot named {tag!r}")
     meta = json.loads(meta_path.read_text())
     vm = Vm(name)
+    if vm.external:
+        die(f"{name} is run by {vm.unit or vm.ssh} and keeps its own disk")
     run_runtime("stop", "-t", "120", vm.container, capture_output=True)
     run_runtime("rm", "-f", vm.container, capture_output=True)
     nocow_dir(vm.dir)

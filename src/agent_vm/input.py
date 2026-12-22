@@ -6,9 +6,10 @@ import time
 from collections.abc import Iterator
 from typing import Any
 
-from .core import Vm, die, qmp
+from .core import Channel, Vm, die, qmp
 from .screen import ACTIVE_RECORDERS, capture_image, record_action, screen_size, wait_screen_change
 from .ui import (
+    GuestInput,
     find_element,
     focus_window,
     get_cached_element,
@@ -77,6 +78,14 @@ def text_keys(text: str) -> Iterator[list[str]]:
             die(f"cannot type {char!r}; copy a file in instead")
 
 
+def controls(vm: Vm) -> Channel | GuestInput:
+    """Open the input channel of a VM: QMP, or the guest helper when no local QEMU runs it.
+
+    @agent claude-opus-5-6
+    """
+    return GuestInput(vm) if vm.ssh else qmp(vm)
+
+
 def pointer(vm: Vm, x: float, y: float, buttons: list[str] | tuple[str, ...] = (), down_up: bool = True) -> None:
     """Move the VM pointer to native screen pixel `(x, y)` and optionally click buttons.
 
@@ -87,7 +96,7 @@ def pointer(vm: Vm, x: float, y: float, buttons: list[str] | tuple[str, ...] = (
         {"type": "abs", "data": {"axis": "x", "value": round(x * 32767 / max(width - 1, 1))}},
         {"type": "abs", "data": {"axis": "y", "value": round(y * 32767 / max(height - 1, 1))}},
     ]
-    with qmp(vm) as ch:
+    with controls(vm) as ch:
         ch.call("input-send-event", events=move)
         if buttons:
             time.sleep(0.08)
@@ -110,7 +119,7 @@ def drag(vm: Vm, x1: float, y1: float, x2: float, y2: float) -> None:
     def scale(val: float, size: int) -> int:
         return round(val * 32767 / max(size - 1, 1))
 
-    with qmp(vm) as ch:
+    with controls(vm) as ch:
         ch.call(
             "input-send-event",
             events=[
@@ -144,7 +153,7 @@ def scroll(vm: Vm, x: float, y: float, amount: int) -> None:
     """
     pointer(vm, x, y)
     button = "wheel-up" if amount > 0 else "wheel-down"
-    with qmp(vm) as ch:
+    with controls(vm) as ch:
         for _ in range(abs(amount)):
             ch.call("input-send-event", events=[{"type": "btn", "data": {"button": button, "down": True}}])
             ch.call("input-send-event", events=[{"type": "btn", "data": {"button": button, "down": False}}])
@@ -155,7 +164,7 @@ def send_keys(vm: Vm, combos: list[list[str]]) -> None:
 
     @agent gemini-4-neon
     """
-    with qmp(vm) as ch:
+    with controls(vm) as ch:
         for keys in combos:
             ch.call("send-key", keys=[{"type": "qcode", "data": k} for k in keys], **{"hold-time": 40})
             time.sleep(0.07)

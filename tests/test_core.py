@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import socket
+import threading
 from pathlib import Path
 from unittest import mock
 
@@ -302,3 +305,166 @@ def test_run_batch_stops_on_error() -> None:
         fw_mock.assert_called_once()
         sv_mock.assert_called_once()
         pa_mock.assert_called_once()
+
+
+def test_unit_vm_is_started_stopped_and_never_deleted(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify VMs run by a systemd user unit go through systemctl and keep their files.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
+    run_dir = tmp_path / "runs" / "desk"
+    run_dir.mkdir(parents=True)
+    (run_dir / "state.json").write_text(json.dumps({"os": "windows", "unit": "desk.service", "user": "Ada"}))
+    active = False
+    calls: list[tuple[str, ...]] = []
+
+    def fake_systemctl(*args: str) -> mock.Mock:
+        nonlocal active
+        calls.append(args)
+        active = {"start": True, "stop": False}.get(args[0], active)
+        return mock.Mock(returncode=0 if args[0] != "is-active" or active else 3, stderr="")
+
+    monkeypatch.setattr(core, "systemctl", fake_systemctl)
+    monkeypatch.setattr(core, "wait_ready", lambda vm, minutes: None)
+    monkeypatch.setattr(core, "run_runtime", mock.Mock(side_effect=AssertionError("no container for unit VMs")))
+
+    core.sweep_stopped()
+    vm = core.up_vm("desk")
+    assert ("start", "desk.service") in calls
+    assert vm.running()
+    assert "run by desk.service" in core.format_view(vm)
+    assert core.guest_command(vm, "whoami")[1][-1].startswith("$env:CI_HOME = 'C:\\Users\\Ada'; ")
+
+    core.down_vm("desk")
+    assert calls[-1] == ("stop", "desk.service")
+    assert (run_dir / "state.json").exists()
+    for blocked in (
+        lambda: core.up_vm("desk", fresh=True),
+        lambda: core.up_vm("desk", from_snapshot="clean"),
+        lambda: core.snapshot_save("desk", "clean"),
+    ):
+        with pytest.raises(SystemExit):
+            blocked()
+
+
+def test_unit_vm_screen_is_captured_in_the_guest(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify unit VMs are captured through the guest helper instead of QMP or VNC.
+
+    @agent claude-opus-5-6
+    """
+    png = tmp_path / "screen.png"
+    Image.new("RGB", (64, 36), "red").save(png)
+    vm = mock.Mock(unit="desk.service")
+    vm.name = "desk"
+    monkeypatch.setattr(screen, "capture_desktop", lambda _: png.read_bytes())
+    monkeypatch.setattr(screen, "qmp", mock.Mock(side_effect=AssertionError("QMP cannot read this display")))
+    assert screen.capture_image(vm).size == (64, 36)
+    assert screen.SIZES.pop("desk") == (64, 36)
+
+
+def test_ssh_vm_speaks_the_guest_agent_protocol(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify a VM on another host runs commands over one reused SSH channel and is never started or stopped.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
+    run_dir = tmp_path / "runs" / "far"
+    run_dir.mkdir(parents=True)
+    (run_dir / "state.json").write_text(json.dumps({"os": "windows", "ssh": "Ada@far", "user": "Ada"}))
+    connections = 0
+
+    def fake_connect(target: str) -> socket.socket:
+        nonlocal connections
+        assert target == "Ada@far"
+        connections += 1
+        ours, theirs = socket.socketpair()
+
+        def serve() -> None:
+            with theirs, theirs.makefile("rw") as stream:
+                replies = {
+                    "guest-ping": {},
+                    "guest-exec": {"pid": 7},
+                    "guest-exec-status": {"exited": True, "exitcode": 3, "out-data": base64.b64encode(b"hi").decode()},
+                }
+                stream.write('{"return":{}}\n')
+                stream.flush()
+                for line in stream:
+                    name = json.loads(line)["execute"]
+                    reply = {"return": replies[name]} if name in replies else {"error": {"desc": "nope"}}
+                    stream.write(json.dumps(reply) + "\n")
+                    stream.flush()
+
+        threading.Thread(target=serve, daemon=True).start()
+        return ours
+
+    monkeypatch.setattr(core.remote, "connect", fake_connect)
+    monkeypatch.setattr(core, "REMOTE_CHANNELS", {})
+    vm = core.Vm("far")
+    assert vm.running()
+    assert core.guest_exec(vm, "exit 3", capture=True) == (3, "hi")
+    assert core.read_guest(vm, "C:\\missing") is None
+    assert core.format_view(vm) == "far (windows): ssh Ada@far"
+    assert connections == 1
+    for blocked in (lambda: core.up_vm("far"), lambda: core.down_vm("far")):
+        with pytest.raises(SystemExit):
+            blocked()
+    core.sweep_stopped()
+    assert run_dir.exists()
+
+
+def test_guest_input_events_for_ssh_vms(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify QMP pointer and key calls become one guest helper request.
+
+    @agent claude-opus-5-6
+    """
+    sent: list[dict[str, object]] = []
+    monkeypatch.setattr(ui, "_windows_rpc", lambda vm, payload: sent.append(payload) or {"ok": True})
+    monkeypatch.setitem(screen.SIZES, "far", (201, 101))
+    vm = mock.Mock(ssh="Ada@far")
+    vm.name = "far"
+    vm_input.pointer(vm, 100, 50, ["left"])
+    vm_input.send_keys(vm, [["ctrl", "a"]])
+    assert sent == [
+        {
+            "op": "input",
+            "events": [{"x": 16384, "y": 16384}, {"button": "left", "down": True}, {"button": "left", "down": False}],
+        },
+        {
+            "op": "input",
+            "events": [
+                {"key": 0x11, "down": True},
+                {"key": ord("A"), "down": True},
+                {"key": ord("A"), "down": False},
+                {"key": 0x11, "down": False},
+            ],
+        },
+    ]
+
+
+def test_slow_windows_helper_gets_a_request_only_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify a late pickup starts a helper without repeating the request, which would type or click twice.
+
+    @agent claude-opus-5-6
+    """
+    files: dict[str, bytes] = {}
+    written: list[str] = []
+    now = [0.0]
+
+    def write(_vm: object, path: str, data: bytes) -> None:
+        written.append(path)
+        files[path] = data
+
+    def start_helper(*_: object, **__: object) -> None:
+        files[written[0].replace("req-", "resp-")] = b'{"ok": true}'
+        del files[written[0]]
+
+    monkeypatch.setattr(ui, "write_guest", write)
+    monkeypatch.setattr(ui, "read_guest", lambda _vm, path: files.get(path))
+    monkeypatch.setattr(ui, "guest_file_exists", lambda _vm, _path: True)
+    monkeypatch.setattr(ui, "desktop_exec", start_helper)
+    clock = mock.Mock(time=lambda: now[0], time_ns=lambda: 1, sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monkeypatch.setattr(ui, "time", clock)
+    assert ui._windows_rpc(mock.Mock(), {"op": "input", "events": []}) == {"ok": True}
+    assert len(written) == 1
+    assert now[0] >= 2

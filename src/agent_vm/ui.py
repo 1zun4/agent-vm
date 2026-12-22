@@ -7,9 +7,10 @@ import json
 import shlex
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Self
 
 from .core import Vm, desktop_exec, die, guest_exec, guest_file_exists, read_guest, write_guest
+from .remote import guest_events
 
 INTERACTIVE_ROLES: frozenset[str] = frozenset(
     {
@@ -54,7 +55,7 @@ INTERACTIVE_ROLES: frozenset[str] = frozenset(
     }
 )
 
-WINDOWS_UI_HELPER = r"""Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+WINDOWS_UI_HELPER = r"""Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -64,6 +65,19 @@ public static class Win32Focus {
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     public static long GetForeground() { return GetForegroundWindow().ToInt64(); }
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags, int x, int y, int data, UIntPtr extra);
+    [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+    [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
+    public static void Move(int x, int y) { mouse_event(0x8001, x * 2 + 1, y * 2 + 1, 0, UIntPtr.Zero); }
+    public static void Button(string name, bool down) {
+        if (name.StartsWith("wheel")) { if (down) mouse_event(0x0800, 0, 0, name == "wheel-up" ? 120 : -120, UIntPtr.Zero); return; }
+        uint flag = name == "right" ? 0x08u : name == "middle" ? 0x20u : 0x02u;
+        mouse_event(down ? flag : flag << 1, 0, 0, 0, UIntPtr.Zero);
+    }
+    public static void Key(int key, bool down) {
+        bool extended = (key >= 0x21 && key <= 0x28) || key == 0x2D || key == 0x2E || key == 0x5B;
+        keybd_event((byte)key, (byte)MapVirtualKey((uint)key, 0), (extended ? 1u : 0u) | (down ? 0u : 2u), UIntPtr.Zero);
+    }
     public static void Focus(long hwndVal) {
         IntPtr h = new IntPtr(hwndVal);
         if (h == IntPtr.Zero) return;
@@ -326,17 +340,45 @@ function Handle-FocusWindow($req) {
     return @{ ok = $false; error = "no window matching '$($req.window)'" }
 }
 
+function Handle-Input($req) {
+    foreach ($event in $req.events) {
+        if ($null -ne $event.key) { [Win32Focus]::Key($event.key, $event.down) }
+        elseif ($event.button) { [Win32Focus]::Button($event.button, $event.down) }
+        else { [Win32Focus]::Move($event.x, $event.y) }
+        Start-Sleep -Milliseconds 15
+    }
+    return @{ ok = $true }
+}
+
+function Handle-Screenshot($req) {
+    $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $bitmap = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $graphics.CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+        $format = if ($req.jpeg) { [System.Drawing.Imaging.ImageFormat]::Jpeg } else { [System.Drawing.Imaging.ImageFormat]::Png }
+        $bitmap.Save("$dir\screen.img", $format)
+    } finally {
+        $graphics.Dispose()
+        $bitmap.Dispose()
+    }
+    return @{ ok = $true; path = "$dir\screen.img" }
+}
+
 $dir = 'C:\ProgramData\vm-ui-v2'
 New-Item -ItemType Directory -Force $dir | Out-Null
 [IO.File]::WriteAllText("$dir\ready", "2")
-while ($true) {
+$used = Get-Date
+while (((Get-Date) - $used).TotalMinutes -lt 10) {
     $request = Get-ChildItem "$dir\req-*" -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($request) {
         $id = $request.Name.Substring(4)
-        $rawReq = ""
-        try { $rawReq = [IO.File]::ReadAllText($request.FullName) } catch {}
-        Remove-Item $request.FullName -ErrorAction SilentlyContinue
-        Remove-Item "$dir\resp-*" -ErrorAction SilentlyContinue
+        try { $claimed = [IO.File]::Open($request.FullName, 'Open', 'Read', 'Delete') } catch { Start-Sleep -Milliseconds 25; continue }
+        Remove-Item $request.FullName
+        $rawReq = (New-Object IO.StreamReader $claimed).ReadToEnd()
+        $claimed.Dispose()
+        $used = Get-Date
+        Get-ChildItem "$dir\resp-*" | Where-Object LastWriteTime -lt (Get-Date).AddMinutes(-1) | Remove-Item -ErrorAction SilentlyContinue
         try {
             $reqObj = if ($rawReq.Trim().StartsWith("{")) { $rawReq | ConvertFrom-Json } else { @{ op = "tree" } }
             $op = [string]$reqObj.op
@@ -346,6 +388,10 @@ while ($true) {
                 $res = Handle-SetValue $reqObj
             } elseif ($op -eq "focus_window") {
                 $res = Handle-FocusWindow $reqObj
+            } elseif ($op -eq "screenshot") {
+                $res = Handle-Screenshot $reqObj
+            } elseif ($op -eq "input") {
+                $res = Handle-Input $reqObj
             } else {
                 $res = Handle-Tree $reqObj
             }
@@ -854,34 +900,33 @@ def is_interactive_element(el: dict[str, Any]) -> bool:
 def _windows_rpc(vm: Vm, payload: dict[str, Any]) -> dict[str, Any]:
     """Send a JSON RPC request to the resident Windows UIA v2 helper, launching it lazily.
 
+    The request is written once, however long the pickup takes: a repeated one would type or click twice.
+
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     folder = "C:\\ProgramData\\vm-ui-v2"
+    request = f"{folder}\\req-{time.time_ns()}"
     raw_req = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    for attempt in range(2):
-        request = f"{folder}\\req-{time.time_ns()}"
-        try:
-            write_guest(vm, request, raw_req)
-        except RuntimeError:
-            pass
-        else:
-            pickup_deadline = time.time() + (2.0 if attempt == 0 else 15.0)
-            picked_up = False
-            while time.time() < pickup_deadline:
-                if read_guest(vm, request) is None:
-                    picked_up = True
-                    break
-                time.sleep(0.04)
-            if picked_up:
+    sent = False
+    for patience in (2.0, 30.0):
+        if not sent:
+            try:
+                write_guest(vm, request, raw_req)
+                sent = True
+            except RuntimeError:
+                pass
+        pickup_deadline = time.time() + patience
+        while sent and time.time() < pickup_deadline:
+            if read_guest(vm, request) is None:
                 deadline = time.time() + 30.0
                 while time.time() < deadline:
                     if (data := read_guest(vm, request.replace("req-", "resp-"))) is not None:
-                        text = data.decode("utf-8", "replace").lstrip("\ufeff")
-                        return dict(json.loads(text))
+                        return dict(json.loads(data.decode("utf-8", "replace").lstrip("\ufeff")))
                     time.sleep(0.06)
-                if attempt == 1:
-                    die("the Windows UI helper stopped answering")
-        if attempt == 0:
+                die("the Windows UI helper stopped answering")
+            time.sleep(0.04)
+        if patience == 2.0:
             desktop_exec(vm, WINDOWS_UI_HELPER, detach=True)
             ready_deadline = time.time() + 25.0
             while time.time() < ready_deadline:
@@ -890,6 +935,39 @@ def _windows_rpc(vm: Vm, payload: dict[str, Any]) -> dict[str, Any]:
                 time.sleep(0.35)
     die("the Windows UI helper did not start")
     return {"ok": False, "error": "Windows UI helper failed to start"}
+
+
+def capture_desktop(vm: Vm) -> bytes:
+    """Capture the Windows desktop from inside the guest: PNG, or JPEG when it travels over SSH.
+
+    @agent claude-opus-5-6
+    """
+    res = _windows_rpc(vm, {"op": "screenshot", "jpeg": bool(vm.ssh)})
+    data = read_guest(vm, res["path"]) if res.get("ok") else None
+    if not data:
+        die(f"capturing the desktop failed: {res.get('error', 'no image')}")
+    return data
+
+
+class GuestInput:
+    """QMP input stand-in that collects events and sends them through the guest helper in one request.
+
+    @agent claude-opus-5-6
+    """
+
+    def __init__(self, vm: Vm):
+        self.vm = vm
+        self.events: list[dict[str, Any]] = []
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, kind: type[BaseException] | None, *_: object) -> None:
+        if kind is None and self.events:
+            _windows_rpc(self.vm, {"op": "input", "events": self.events})
+
+    def call(self, command: str, **arguments: Any) -> None:
+        self.events += guest_events(command, arguments)
 
 
 def _linux_rpc(vm: Vm, payload: dict[str, Any]) -> dict[str, Any]:
