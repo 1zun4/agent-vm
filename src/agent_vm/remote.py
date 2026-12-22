@@ -120,17 +120,18 @@ def virtual_key(qcode: str) -> int:
     return VIRTUAL_KEYS[qcode]
 
 
-def guest_events(command: str, arguments: dict[str, Any]) -> list[dict[str, Any]]:
-    """Translate QMP `input-send-event` and `send-key` arguments into events for the guest helper.
+def guest_events(qmp_events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Translate the events of QMP's `input-send-event` for the guest helper.
 
     @agent claude-opus-5-6
     """
-    if command == "send-key":
-        keys = [virtual_key(k["data"]) for k in arguments["keys"]]
-        return [{"key": k, "down": True} for k in keys] + [{"key": k, "down": False} for k in reversed(keys)]
     events: list[dict[str, Any]] = []
-    axes = {e["data"]["axis"]: e["data"]["value"] for e in arguments["events"] if e["type"] == "abs"}
+    axes = {e["data"]["axis"]: e["data"]["value"] for e in qmp_events if e["type"] == "abs"}
     if axes:
         events.append({"x": axes["x"], "y": axes["y"]})
-    events += [{"button": e["data"]["button"], "down": e["data"]["down"]} for e in arguments["events"] if e["type"] == "btn"]
+    for kind, data in ((e["type"], e["data"]) for e in qmp_events):
+        if kind == "btn":
+            events.append({"button": data["button"], "down": data["down"]})
+        elif kind == "key":
+            events.append({"key": virtual_key(data["key"]["data"]), "down": data["down"]})
     return events

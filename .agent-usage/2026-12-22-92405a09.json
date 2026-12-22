@@ -1,0 +1,18 @@
+{
+  "date": "2026-12-22",
+  "change": "fix: typed text lagging behind",
+  "tool": "claude-code",
+  "models": [
+    {
+      "model": "claude-opus-5-6",
+      "provider": "anthropic",
+      "tokens": {
+        "input": 20,
+        "cachedInput": 2072336,
+        "cacheWrite": 39963,
+        "output": 20186
+      },
+      "usd": 1.14
+    }
+  ]
+}

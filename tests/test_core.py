@@ -513,3 +513,24 @@ def test_only_starting_a_local_vm_needs_kvm(monkeypatch: pytest.MonkeyPatch, tmp
     assert done.value.code == 0
     with pytest.raises(SystemExit, match="kvm"):
         core.start_vm(core.Vm("local"), "windows", "4G", "4", "64G", None)
+
+
+def test_every_key_is_up_when_typing_returns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify chords are pressed and released one by one instead of waiting in QEMU's `send-key` queue.
+
+    @agent claude-opus-5-6
+    """
+    calls: list[tuple[str, list[tuple[str, bool]]]] = []
+    channel = mock.MagicMock()
+    channel.__enter__.return_value.call = lambda command, events: calls.append(
+        (command, [(e["data"]["key"]["data"], e["data"]["down"]) for e in events])
+    )
+    monkeypatch.setattr(vm_input, "controls", lambda _vm: channel)
+    monkeypatch.setattr(vm_input.time, "sleep", lambda _seconds: None)
+    vm_input.send_keys(mock.Mock(), list(vm_input.text_keys("A-")))
+    assert calls == [
+        ("input-send-event", [("shift", True), ("a", True)]),
+        ("input-send-event", [("a", False), ("shift", False)]),
+        ("input-send-event", [("minus", True)]),
+        ("input-send-event", [("minus", False)]),
+    ]

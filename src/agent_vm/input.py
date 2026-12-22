@@ -160,16 +160,19 @@ def scroll(vm: Vm, x: float, y: float, amount: int) -> None:
 
 
 def send_keys(vm: Vm, combos: list[list[str]]) -> None:
-    """Send key chords sequentially over QMP and flush QEMU's input queue.
+    """Press and release key chords one after another; every key is up again when this returns.
+
+    QMP's `send-key` queues its delays inside QEMU, which would let the next action overtake longer texts.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     with controls(vm) as ch:
         for keys in combos:
-            ch.call("send-key", keys=[{"type": "qcode", "data": k} for k in keys], **{"hold-time": 40})
-            time.sleep(0.07)
-        # Zero-length relative pointer event flushes QEMU's queued final keystroke immediately
-        ch.call("input-send-event", events=[{"type": "rel", "data": {"axis": "x", "value": 0}}])
+            for chord, down, pause in ((keys, True, 0.04), (keys[::-1], False, 0.03)):
+                keyboard = [{"type": "key", "data": {"key": {"type": "qcode", "data": k}, "down": down}} for k in chord]
+                ch.call("input-send-event", events=keyboard)
+                time.sleep(pause)
 
 
 def resolve_target(

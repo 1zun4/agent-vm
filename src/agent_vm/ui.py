@@ -974,8 +974,8 @@ class GuestInput:
         if kind is None and self.events:
             _windows_rpc(self.vm, {"op": "input", "events": self.events})
 
-    def call(self, command: str, **arguments: Any) -> None:
-        self.events += guest_events(command, arguments)
+    def call(self, _command: str, events: list[dict[str, Any]]) -> None:
+        self.events += guest_events(events)
 
 
 def _linux_rpc(vm: Vm, payload: dict[str, Any]) -> dict[str, Any]:
