@@ -389,7 +389,10 @@ def start_vm(
     """Start the QEMU container for a VM inside the caller's process tree.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
+    if not Path("/dev/kvm").exists():
+        die("/dev/kvm is missing; VMs need KVM (enable SVM/VT-x in BIOS)")
     spec = OS_SPECS[image_os]
     ports = {k: free_port() for k in spec["ports"]}
     env = {

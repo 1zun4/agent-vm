@@ -748,8 +748,6 @@ def main(argv: list[str] | None = None) -> None:
     """
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.verb not in ("doctor", "setup", "mcp", "list") and not os.path.exists("/dev/kvm"):
-        core.die("/dev/kvm is missing; VMs need KVM (enable SVM/VT-x in BIOS)")
     if args.verb in ("up", "run", "list"):
         core.sweep_stopped()
     if args.verb == "snapshot" and args.action in ("save", "restore") and not args.name:

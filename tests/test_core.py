@@ -496,3 +496,20 @@ def test_guest_agent_sync_is_repeated_when_the_first_is_lost(monkeypatch: pytest
         assert ch.call("guest-ping") == {"pong": 1}
     thread.join(5)
     assert not thread.is_alive()
+
+
+def test_only_starting_a_local_vm_needs_kvm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify a host without KVM can use machines reached over SSH and is told why it cannot start its own.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
+    for owner in (Path, core.os.path):
+        exists = owner.exists
+        monkeypatch.setattr(owner, "exists", lambda path, exists=exists: str(path) != "/dev/kvm" and exists(path))
+    monkeypatch.setattr(core, "need_vm", lambda name: mock.Mock(external=True, unit=None, ssh="Ada@far", os="windows"))
+    with pytest.raises(SystemExit) as done:
+        cli.main(["view", "far"])
+    assert done.value.code == 0
+    with pytest.raises(SystemExit, match="kvm"):
+        core.start_vm(core.Vm("local"), "windows", "4G", "4", "64G", None)
