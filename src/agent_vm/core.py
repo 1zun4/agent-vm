@@ -584,6 +584,8 @@ def qmp(vm: Vm, timeout: float = 30) -> Channel:
 def qga(vm: Vm, timeout: float = 30) -> Channel:
     """Open an exclusively locked, synced QEMU Guest Agent channel to the VM.
 
+    Windows sometimes drops the first message after a reconnect, so the sync is sent again every second.
+
     @agent gemini-4-neon
     @agent claude-opus-5-6
     """
@@ -594,12 +596,21 @@ def qga(vm: Vm, timeout: float = 30) -> Channel:
     try:
         ch = Channel(vm.socket("qga"), timeout=timeout)
         ch.lock = lock
-        token = int(time.time_ns()) & 0x7FFFFFFF
-        ch.sock.sendall(
-            b"\xff" + json.dumps({"execute": "guest-sync-delimited", "arguments": {"id": token}}).encode() + b"\n"
-        )
+        deadline = time.time() + timeout
+        ch.sock.settimeout(min(1.0, timeout))
+        token = 0
         while True:
-            data = ch.sock.recv(1 << 16)
+            try:
+                if not token:
+                    token = time.time_ns() & 0x7FFFFFFF
+                    sync = {"execute": "guest-sync-delimited", "arguments": {"id": token}}
+                    ch.sock.sendall(b"\xff" + json.dumps(sync).encode() + b"\n")
+                data = ch.sock.recv(1 << 16)
+            except TimeoutError:
+                if time.time() >= deadline:
+                    raise
+                token = 0
+                continue
             if not data:
                 ch.close()
                 raise ConnectionError("guest agent closed")
@@ -609,6 +620,7 @@ def qga(vm: Vm, timeout: float = 30) -> Channel:
                 line, rest = after.split(b"\n", 1)
                 if json.loads(line).get("return") == token:
                     ch.buf = rest
+                    ch.sock.settimeout(timeout)
                     return ch
     except Exception:
         lock.close()
@@ -895,11 +907,13 @@ def desktop_exec(
         f"$p = New-ScheduledTaskPrincipal -UserId '{vm.user}' -LogonType Interactive -RunLevel Highest; "
         f"$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -AllowStartIfOnBatteries; "
         f"Register-ScheduledTask -TaskName '{job}' -Action $a -Principal $p -Settings $s -Force | Out-Null; "
-        f"Start-ScheduledTask -TaskName '{job}'; Start-Sleep -Milliseconds 600; "
-        f"Unregister-ScheduledTask -TaskName '{job}' -Confirm:$false"
+        f"Start-ScheduledTask -TaskName '{job}'; "
+        f"for ($i = 0; $i -lt 200 -and -not (Test-Path '{folder}\\pid'); $i++) {{ Start-Sleep -Milliseconds 100 }}; "
+        f"Unregister-ScheduledTask -TaskName '{job}' -Confirm:$false; "
+        f"if (-not (Test-Path '{folder}\\pid')) {{ exit 1 }}"
     )
     if guest_exec(vm, register, stream=False) != 0:
-        die("starting the desktop task failed")
+        die(f"starting the desktop task failed; is {vm.user} signed in?")
     if detach:
         return (0, "") if capture else 0
     deadline = time.time() + timeout if timeout else None

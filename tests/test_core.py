@@ -468,3 +468,31 @@ def test_slow_windows_helper_gets_a_request_only_once(monkeypatch: pytest.Monkey
     assert ui._windows_rpc(mock.Mock(), {"op": "input", "events": []}) == {"ok": True}
     assert len(written) == 1
     assert now[0] >= 2
+
+
+def test_guest_agent_sync_is_repeated_when_the_first_is_lost(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify a sync dropped by the guest is sent again and leaves no stale reply behind.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
+    ctl = tmp_path / "runs" / "win" / "ctl"
+    ctl.mkdir(parents=True)
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(str(ctl / "qga.sock"))
+    server.listen()
+
+    def serve() -> None:
+        with server, server.accept()[0] as peer, peer.makefile("rb") as stream:
+            stream.readline()
+            token = json.loads(stream.readline().lstrip(b"\xff"))["arguments"]["id"]
+            peer.sendall(b"\xff" + json.dumps({"return": token}).encode() + b"\n")
+            assert json.loads(stream.readline()) == {"execute": "guest-ping"}
+            peer.sendall(b'{"return": {"pong": 1}}\n')
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    with core.qga(core.Vm("win"), timeout=5) as ch:
+        assert ch.call("guest-ping") == {"pong": 1}
+    thread.join(5)
+    assert not thread.is_alive()
