@@ -121,6 +121,10 @@ While a hub runs it stops disposable VMs: the newest first when the host runs lo
 - **Windows on another host:** `{"os": "windows", "ssh": "Ada@desk", "user": "Ada"}`. Needs OpenSSH with key login for an administrator who is signed in to the desktop. `vm_up` / `vm_down` are refused; start it where it runs.
 - `user` replaces `ci` in `$env:CI_HOME` and for `desktop=True`. Screenshots are taken inside Windows and show the primary monitor; the secure desktop (UAC, lock screen) is not visible.
 
+- **In T3 Code:** the hub lists both kinds under their `label`, with the picture taken inside Windows, a few times a second. It never stops one by itself, and agents cannot turn one off there. Optional in `state.json`:
+  - `note`: told to every agent that opens the machine, such as "Mute it before you start a game."
+  - `occupied`: system units that run the same disk in another mode, and what to show meanwhile, such as `{"desk-gpu.service": "it has the whole GPU"}`.
+
 ## CLI Quick Reference
 
 ```sh

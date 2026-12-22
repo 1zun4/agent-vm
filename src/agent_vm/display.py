@@ -1,4 +1,4 @@
-"""A VM's live display over VNC: one connection that every viewer shares, for video and input."""
+"""A VM's live display that its viewers share, for video and input: over VNC, or from inside a permanent machine."""
 
 from __future__ import annotations
 
@@ -13,35 +13,108 @@ from typing import Any
 from PIL import Image
 
 from .core import Vm
+from .input import SHIFTED, controls, qcode
 from .screen import check_size, paint, strips
+from .ui import capture_desktop, type_text
 
 RAW, DESKTOP_SIZE, LED_STATE = 0, -223, -261
+LEFT, RIGHT, WHEEL_UP, WHEEL_DOWN = 1, 4, 8, 16
+SHIFT, SUPER, TAB, RETURN = 0xFFE1, 0xFFEB, 0xFF09, 0xFF0D
+QCODES: dict[int, str] = {
+    **{ord(c): qcode(c) for c in "abcdefghijklmnopqrstuvwxyz1234567890 -=[]\\;'`,./"},
+    **{0xFFBE + i: f"f{i + 1}" for i in range(12)},
+    **{0xFFB0 + i: f"kp_{i}" for i in range(10)},
+    RETURN: "ret", 0xFF1B: "esc", 0xFF08: "backspace", TAB: "tab", 0xFFE5: "caps_lock", 0xFF61: "print",
+    0xFF14: "scroll_lock", 0xFF13: "pause", 0xFF63: "insert", 0xFF50: "home", 0xFF55: "pgup", 0xFFFF: "delete",
+    0xFF57: "end", 0xFF56: "pgdn", 0xFF53: "right", 0xFF51: "left", 0xFF54: "down", 0xFF52: "up", 0xFF7F: "num_lock",
+    0xFFAF: "kp_divide", 0xFFAA: "kp_multiply", 0xFFAD: "kp_subtract", 0xFFAB: "kp_add", 0xFF8D: "kp_enter",
+    0xFFAE: "kp_decimal", 0xFF67: "menu", 0xFFE3: "ctrl", SHIFT: "shift", 0xFFE9: "alt", SUPER: "meta_l",
+    0xFFE4: "ctrl_r", 0xFFE2: "shift_r", 0xFFEA: "alt_r", 0xFFEC: "meta_r",
+}
+MOUSE = {LEFT: "left", RIGHT: "right", WHEEL_UP: "wheel-up", WHEEL_DOWN: "wheel-down"}
 
 
 class Display:
-    """A VM's screen over one VNC connection that its viewers share: the newest frame as JPEG, plus pointer and keys.
+    """A VM's screen that its viewers share: the newest frame as JPEG, plus pointer and keys.
 
     @agent claude-opus-5-6
     """
 
-    def __init__(self, port: int):
+    def __init__(self, vm: Vm):
+        self.vm = vm
         self.viewers = 0
         self.phone = False
         self.trouble = ""
         self.size = (0, 0)
-        self.image = Image.new("RGB", (1, 1))
         self.frame = b""
         self.number = 0
         self.changed = asyncio.Event()
-        self.writer: asyncio.StreamWriter | None = None
-        self.connection = asyncio.create_task(self.connect(port))
+        self.connection = asyncio.create_task(self.connect())
 
     @property
     def closed(self) -> bool:
         return self.connection.done()
 
-    async def connect(self, port: int) -> None:
+    async def connect(self) -> None:
+        """Keep `frame` current until the VM stops."""
+        raise NotImplementedError
+
+    def show(self, jpeg: bytes) -> None:
+        self.frame = jpeg
+        self.number += 1
+        self.changed.set()
+        self.changed = asyncio.Event()
+
+    async def next_frame(self, seen: int) -> tuple[int, bytes]:
+        """Wait up to 5 seconds for a frame after number `seen`; without one the bytes are empty."""
+        if self.number == seen and not self.closed:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.changed.wait(), 5)
+        return self.number, self.frame if self.number != seen else b""
+
+    def pointer(self, buttons: int, x: float, y: float) -> None:
+        raise NotImplementedError
+
+    def key(self, keysym: int, down: bool) -> None:
+        raise NotImplementedError
+
+    def chord(self, *keysyms: int) -> None:
+        for keysym in keysyms:
+            self.key(keysym, True)
+        for keysym in reversed(keysyms):
+            self.key(keysym, False)
+
+    async def type(self, text: str) -> bool:
+        """Type ASCII characters on a US layout, no faster than QEMU passes keys on; false if some are left out."""
+        complete = True
+        for char in text:
+            if char in "\n\t":
+                keys = (RETURN if char == "\n" else TAB,)
+            elif " " <= char <= "~":
+                key = ord(SHIFTED.get(char, char.lower()))
+                keys = (SHIFT, key) if char in SHIFTED or char.isupper() else (key,)
+            else:
+                complete = False
+                continue
+            self.chord(*keys)
+            await asyncio.sleep(0.02 * len(keys))
+        return complete
+
+
+class VncDisplay(Display):
+    """The screen of a VM in a container, over one VNC connection.
+
+    @agent claude-opus-5-6
+    """
+
+    def __init__(self, vm: Vm):
+        self.image = Image.new("RGB", (1, 1))
+        self.writer: asyncio.StreamWriter | None = None
+        super().__init__(vm)
+
+    async def connect(self) -> None:
         try:
+            port = int(self.vm.state["ports"]["vnc"])
             reader, self.writer = await asyncio.open_connection("127.0.0.1", port, limit=1 << 22)
             await self.follow(reader, self.writer)
         except (OSError, EOFError):
@@ -75,10 +148,7 @@ class Display:
             size, painted = self.size, await self.update(read)
             incremental = int(self.size == size)
             if painted:
-                self.frame = await asyncio.to_thread(self.encode)
-                self.number += 1
-                self.changed.set()
-                self.changed = asyncio.Event()
+                self.show(await asyncio.to_thread(self.encode))
             await asyncio.sleep(max(0.0, 0.08 - (time.monotonic() - started)))
 
     def resize(self, width: int, height: int) -> None:
@@ -110,13 +180,6 @@ class Display:
         self.image.save(out, "JPEG", quality=70)
         return out.getvalue()
 
-    async def next_frame(self, seen: int) -> tuple[int, bytes]:
-        """Wait up to 5 seconds for a frame after number `seen`; without one the bytes are empty."""
-        if self.number == seen and not self.closed:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self.changed.wait(), 5)
-        return self.number, self.frame if self.number != seen else b""
-
     def pointer(self, buttons: int, x: float, y: float) -> None:
         across, down = (round(min(max(at, 0.0), 1.0) * (size - 1)) for at, size in zip((x, y), self.size))
         self.send(struct.pack(">BBHH", 5, buttons, across, down))
@@ -124,15 +187,84 @@ class Display:
     def key(self, keysym: int, down: bool) -> None:
         self.send(struct.pack(">BBxxI", 4, down, keysym))
 
-    def chord(self, *keysyms: int) -> None:
-        for keysym in keysyms:
-            self.key(keysym, True)
-        for keysym in reversed(keysyms):
-            self.key(keysym, False)
-
     def send(self, message: bytes) -> None:
         if self.number and self.writer and not self.closed:
             self.writer.write(message)
+
+
+class GuestDisplay(Display):
+    """The screen of a permanent machine, pictured from inside.
+
+    Its QEMU draws into a window or on a passed-through GPU, or runs on another host, so nothing outside sees the screen. A
+    picture takes the guest 0.2 to 0.9 seconds, the first one about 16.
+
+    @agent claude-opus-5-6
+    """
+
+    def __init__(self, vm: Vm):
+        self.inputs: asyncio.Queue[list[dict[str, Any]]] = asyncio.Queue()
+        self.buttons = 0
+        super().__init__(vm)
+
+    async def connect(self) -> None:
+        sending = asyncio.create_task(self.send_inputs())
+        before = b""
+        try:
+            while True:
+                started = time.monotonic()
+                try:
+                    jpeg = await asyncio.to_thread(capture_desktop, self.vm, jpeg=True)
+                except (OSError, RuntimeError, ValueError, SystemExit):
+                    if not await asyncio.to_thread(self.vm.running):
+                        return
+                    await asyncio.sleep(1)
+                    continue
+                if jpeg != before:
+                    before = jpeg
+                    with Image.open(io.BytesIO(jpeg)) as image:
+                        self.size = image.size
+                    self.show(jpeg)
+                await asyncio.sleep(max(0.05, 0.2 - (time.monotonic() - started)))
+        finally:
+            sending.cancel()
+            self.changed.set()
+
+    def pointer(self, buttons: int, x: float, y: float) -> None:
+        def event(kind: str, **data: Any) -> dict[str, Any]:
+            return {"type": kind, "data": data}
+
+        at = {"x": x, "y": y}
+        self.inputs.put_nowait([event("abs", axis=axis, value=round(min(max(at[axis], 0), 1) * 32767)) for axis in at])
+        for bit, button in MOUSE.items():
+            if (buttons ^ self.buttons) & bit:
+                self.inputs.put_nowait([event("btn", button=button, down=bool(buttons & bit))])
+        self.buttons = buttons
+
+    def key(self, keysym: int, down: bool) -> None:
+        if code := QCODES.get(keysym):
+            self.inputs.put_nowait([{"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": code}}}])
+
+    async def type(self, text: str) -> bool:
+        if self.vm.os != "windows":
+            return await super().type(text)
+        await asyncio.to_thread(type_text, self.vm, text)
+        return True
+
+    async def send_inputs(self) -> None:
+        while True:
+            batch = [await self.inputs.get()]
+            while not self.inputs.empty():
+                batch.append(self.inputs.get_nowait())
+            with contextlib.suppress(OSError, RuntimeError, ValueError, SystemExit):
+                await asyncio.to_thread(self.deliver, batch)
+
+    def deliver(self, batch: list[list[dict[str, Any]]]) -> None:
+        """Pass events on, holding a mouse button for 60 ms because games look at it once per frame."""
+        with controls(self.vm) as channel:
+            for events in batch:
+                channel.call("input-send-event", events=events)
+                if any(event["type"] == "btn" and event["data"]["down"] for event in events):
+                    time.sleep(0.06)
 
 
 DISPLAYS: dict[str, Display] = {}
@@ -148,7 +280,7 @@ def watching(vm: Vm) -> Iterator[Display]:
     """
     display = DISPLAYS.get(vm.name)
     if display is None or display.closed:
-        display = DISPLAYS[vm.name] = Display(int(vm.state["ports"]["vnc"]))
+        display = DISPLAYS[vm.name] = GuestDisplay(vm) if vm.external else VncDisplay(vm)
     display.viewers += 1
     try:
         with vm.in_use():

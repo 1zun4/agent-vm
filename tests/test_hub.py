@@ -14,7 +14,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -25,7 +25,7 @@ from PIL import Image
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.sync.client import ClientConnection, connect
 
-from agent_vm import core, hub
+from agent_vm import core, display, hub
 from agent_vm.display import DISPLAYS, LED_STATE
 from agent_vm.limits import GIB
 from agent_vm.screen import vnc_capture_image
@@ -885,3 +885,193 @@ def test_a_container_that_does_not_stop_keeps_its_disk(monkeypatch: pytest.Monke
     assert live.shut_down("linux-1") == {"ok": True}
     assert ("rm", "-f", "vm-linux-1") in live.runtime.calls
     assert live.booted() == []
+
+
+class Computer:
+    """Somebody's own Windows machine: a stand-in for its systemd units, its picture from inside and its input channel.
+
+    @agent claude-opus-5-6
+    """
+
+    def __init__(self) -> None:
+        self.units = {"studio.service": "inactive", "studio-gpu.service": "inactive"}
+        self.colour = "navy"
+        self.typed: list[str] = []
+        self.events: list[dict[str, Any]] = []
+        self.stop_allowed = threading.Event()
+        folder = core.runs_dir() / "studio"
+        folder.mkdir(parents=True)
+        state = {"os": "windows", "unit": "studio.service", "user": "Sam", "keep": True, "ram": "3G"}
+        about = {"label": "Sam's Windows", "note": "Mute it first.", "occupied": {"studio-gpu.service": "it has the whole GPU"}}
+        (folder / "state.json").write_text(json.dumps({**state, **about}))
+
+    def systemctl(self, action: str, unit: str, user: bool = True) -> subprocess.CompletedProcess[str]:
+        assert user or unit == "studio-gpu.service"
+        if action == "start":
+            self.units[unit] = "active"
+        elif action == "stop":
+            self.units[unit] = "deactivating"
+            self.stop_allowed.wait(5)
+            self.units[unit] = "inactive"
+        state = self.units[unit]
+        return subprocess.CompletedProcess([], 0 if state == "active" else 3, f"{state}\n", "")
+
+    def picture(self, vm: core.Vm, jpeg: bool = False) -> bytes:
+        assert jpeg and vm.name == "studio"
+        out = io.BytesIO()
+        Image.new("RGB", (640, 360), self.colour).save(out, "JPEG")
+        return out.getvalue()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        pass
+
+    def call(self, command: str, events: list[dict[str, Any]]) -> None:
+        assert command == "input-send-event"
+        self.events += events
+
+
+@pytest.fixture
+def computer(monkeypatch: pytest.MonkeyPatch, live: Hub) -> Computer:
+    """A permanent machine next to the hub's images.
+
+    @agent claude-opus-5-6
+    """
+    machine = Computer()
+    monkeypatch.setattr(core, "systemctl", machine.systemctl)
+    monkeypatch.setattr(core, "unit_memory", lambda unit: GIB)
+    monkeypatch.setattr(display, "capture_desktop", machine.picture)
+    monkeypatch.setattr(display, "controls", lambda vm: machine)
+    monkeypatch.setattr(display, "type_text", lambda vm, text: machine.typed.append(text))
+    return machine
+
+
+def listed(live: Hub) -> dict[str, Any]:
+    """Return the permanent machine as T3 Code sees it.
+
+    @agent claude-opus-5-6
+    """
+    return next(d for d in live.json("/api/devices")["simulators"] if d["id"] == "studio")
+
+
+def test_a_permanent_machine_is_shown_as_somebodys_own(live: Hub, computer: Computer) -> None:
+    """Verify its label and note reach the panel and the agents, who are told that they may not turn it off.
+
+    @agent claude-opus-5-6
+    """
+    shown = listed(live)
+    assert (shown["name"], shown["version"], shown["booted"]) == ("Sam's Windows", "Permanent", False)
+    tool = shown["agentTool"]
+    assert tool["mayShutDown"] is False
+    assert "Mute it first." in tool["guide"] and "as user Sam" in tool["guide"] and "only detaches" in tool["guide"]
+    assert "shutdown: true" not in tool["guide"]
+
+
+def test_a_permanent_machine_is_watched_and_driven_from_inside(live: Hub, computer: Computer) -> None:
+    """Verify its picture, mouse, keys and any pasted text go through the machine itself.
+
+    @agent claude-opus-5-6
+    """
+    assert live.boot("studio") == {"ok": True, "id": "studio"}
+    assert live.booted() == ["studio"]
+    with live.video("studio") as video, live.control("studio") as viewer:
+        tag, jpeg = chunk(video)
+        assert tag == hub.SEED and Image.open(io.BytesIO(jpeg)).size == (640, 360)
+        computer.colour = "red"
+        while chunk(video)[0] != hub.SEED:
+            pass
+        screen = json.loads(viewer.recv()[1:])
+        assert screen == {"width": 640, "height": 360, "orientation": "landscape_left"}
+        viewer.recv()
+        viewer.send(message(hub.TOUCH, type="begin", x=0.5, y=1))
+        viewer.send(message(hub.TOUCH, type="end", x=0.5, y=1))
+        viewer.send(message(hub.KEY, type="down", usage=0x04))
+        viewer.send(message(hub.KEY, type="up", usage=0x04))
+        viewer.send(message(hub.PASTE, requestId=7, text="Grüße, z!"))
+        assert json.loads(viewer.recv()[1:]) == {"requestId": 7, "ok": True}
+        wait_until(lambda: len(computer.events) >= 10)
+    assert computer.typed == ["Grüße, z!"]
+    assert {"type": "abs", "data": {"axis": "y", "value": 32767}} in computer.events
+    pressed = [e["data"] for e in computer.events if e["type"] == "btn"]
+    assert pressed == [{"button": "left", "down": True}, {"button": "left", "down": False}]
+    keys = [e["data"] for e in computer.events if e["type"] == "key"]
+    assert [(k["key"]["data"], k["down"]) for k in keys] == [("a", True), ("a", False)]
+
+
+def test_a_permanent_machine_comes_back_after_a_slow_shutdown(live: Hub, computer: Computer) -> None:
+    """Verify it cannot start while it shuts down, and is shown again when somebody starts it elsewhere.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("studio")
+    stopping = threading.Thread(target=live.shut_down, args=("studio",))
+    stopping.start()
+    wait_until(lambda: listed(live)["version"] == "Permanent, shutting down")
+    assert not listed(live)["booted"] and "still shutting down" in live.boot("studio")["error"]
+    computer.stop_allowed.set()
+    stopping.join()
+    assert listed(live)["version"] == "Permanent"
+    computer.units["studio.service"] = "active"
+    assert listed(live)["booted"] and live.boot("studio") == {"ok": True, "id": "studio"}
+
+
+def test_a_permanent_machine_is_not_started_twice_or_without_memory(
+    monkeypatch: pytest.MonkeyPatch, live: Hub, computer: Computer
+) -> None:
+    """Verify another service that runs the same disk, and a host without room for it, both refuse the start.
+
+    @agent claude-opus-5-6
+    """
+    computer.units["studio-gpu.service"] = "active"
+    assert listed(live)["version"] == "Permanent, it has the whole GPU"
+    assert live.boot("studio") == {"ok": False, "error": "Sam's Windows cannot start: it has the whole GPU"}
+    computer.units["studio-gpu.service"] = "inactive"
+    monkeypatch.setattr(core, "host_memory", lambda: (4 * GIB, 16 * GIB))
+    assert "not enough free memory" in live.boot("studio")["error"]
+    assert computer.units["studio.service"] == "inactive"
+
+
+def test_memory_a_permanent_machine_has_yet_to_take_is_not_given_away(
+    monkeypatch: pytest.MonkeyPatch, live: Hub, computer: Computer
+) -> None:
+    """Verify a VM that starts next to it leaves it what it was promised.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("studio")
+    monkeypatch.setattr(core, "host_memory", lambda: (8 * GIB, 16 * GIB))
+    assert live.boot("new-linux")["error"].endswith("only 8.0 GiB is free, 4.0 GiB of it promised to running VMs")
+
+
+def test_the_hub_never_stops_a_permanent_machine_by_itself(
+    monkeypatch: pytest.MonkeyPatch, live: Hub, computer: Computer
+) -> None:
+    """Verify neither its age nor a host without memory touches somebody's own computer.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("studio")
+    live.age("studio", 24 * 60)
+    monkeypatch.setattr(core, "host_memory", lambda: (0, 16 * GIB))
+    live.guard.look(everything=True)
+    assert live.booted() == ["studio"]
+
+
+def test_a_machine_that_gives_no_answer_does_not_hold_up_the_list(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify a computer on another host that is off or hangs counts as off, while the other VMs are shown.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    folder = live.home / "runs" / "far"
+    folder.mkdir()
+    (folder / "state.json").write_text(json.dumps({"os": "windows", "ssh": "Sam@far", "user": "Sam"}))
+    answered = threading.Event()
+    monkeypatch.setattr(core, "guest_ready", lambda vm: answered.wait(9))
+    begun = time.monotonic()
+    assert live.booted() == ["linux-1"]
+    assert time.monotonic() - begun < 6
+    answered.set()
+    assert live.booted() == ["far", "linux-1"]

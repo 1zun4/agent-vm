@@ -29,6 +29,7 @@ docs/media/      Recorded Windows, Linux, and macOS demo GIFs
 - Containers start only in `core.start_vm`: it holds the start lock, checks `limits.refusal`, caps memory with swap equal to it and sets `--oom-score-adj 1000`. A path around it can run the host out of memory.
 - A VM's disk, container and `state.json` change only inside `Vm.changing()`, and the state is saved before the container starts. Otherwise two starts share a disk, or a container runs that no hub sees.
 - `Vm.running()` raises when the container runtime gives no answer. Never treat that as off: a disposable VM that is off gets deleted.
+- A machine with `Vm.external` is somebody's own computer. Nothing in the hub stops, clones or deletes it, and `mayShutDown: false` keeps T3 Code's agents from turning it off.
 - Whatever keeps a VM busy without a `ctl/*.lock` held or touched has to run in `Vm.in_use()`, or the hub stops the VM as unused.
 - A guest chooses the size of its screen, its output and its files. Bound them before they are held in memory, the hub may have only 512 MiB.
 - The hub's routes, chunk tags and message bytes belong to expo-device-hub's API as T3 Code speaks it. `platform` stays `ios`: released T3 clients reject any other value for a PC.

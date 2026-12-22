@@ -79,6 +79,18 @@ public static class Win32Focus {
         bool extended = (key >= 0x21 && key <= 0x28) || key == 0x2D || key == 0x2E || key == 0x5B;
         keybd_event((byte)key, (byte)MapVirtualKey((uint)key, 0), (extended ? 1u : 0u) | (down ? 0u : 2u), UIntPtr.Zero);
     }
+    [StructLayout(LayoutKind.Explicit, Size = 40)] struct Stroke {
+        [FieldOffset(0)] public uint Type; [FieldOffset(10)] public ushort Char; [FieldOffset(12)] public uint Flags;
+    }
+    [DllImport("user32.dll")] static extern uint SendInput(uint count, Stroke[] strokes, int size);
+    public static void Type(string text) {
+        foreach (char c in text) {
+            if (c == '\n' || c == '\t') { int key = c == '\n' ? 0x0D : 0x09; Key(key, true); Key(key, false); continue; }
+            Stroke[] strokes = new Stroke[2];
+            for (int i = 0; i < 2; i++) { strokes[i].Type = 1; strokes[i].Char = c; strokes[i].Flags = i == 0 ? 4u : 6u; }
+            SendInput(2, strokes, 40);
+        }
+    }
     public static void Focus(long hwndVal) {
         IntPtr h = new IntPtr(hwndVal);
         if (h == IntPtr.Zero) return;
@@ -396,6 +408,9 @@ while (((Get-Date) - $used).TotalMinutes -lt 10) {
                 $res = Handle-Screenshot $reqObj
             } elseif ($op -eq "input") {
                 $res = Handle-Input $reqObj
+            } elseif ($op -eq "type") {
+                [Win32Focus]::Type([string]$reqObj.text)
+                $res = @{ ok = $true }
             } else {
                 $res = Handle-Tree $reqObj
             }
@@ -943,12 +958,12 @@ def _windows_rpc(vm: Vm, payload: dict[str, Any]) -> dict[str, Any]:
     return {"ok": False, "error": "Windows UI helper failed to start"}
 
 
-def capture_desktop(vm: Vm) -> bytes:
-    """Capture the Windows desktop from inside the guest: PNG, or JPEG when it travels over SSH.
+def capture_desktop(vm: Vm, jpeg: bool = False) -> bytes:
+    """Capture the Windows desktop from inside the guest: PNG, or JPEG on request and when it travels over SSH.
 
     @agent claude-opus-5-6
     """
-    res = _windows_rpc(vm, {"op": "screenshot", "jpeg": bool(vm.ssh)})
+    res = _windows_rpc(vm, {"op": "screenshot", "jpeg": jpeg or bool(vm.ssh)})
     data = None
     for _ in range(20 if res.get("ok") else 0):
         if data := read_guest(vm, res["path"]):
@@ -957,6 +972,16 @@ def capture_desktop(vm: Vm) -> bytes:
     if not data:
         die(f"capturing the desktop failed: {res.get('error', 'no image')}")
     return data
+
+
+def type_text(vm: Vm, text: str) -> None:
+    """Type any text into the focused Windows control, whatever the keyboard layout is.
+
+    @agent claude-opus-5-6
+    """
+    res = _windows_rpc(vm, {"op": "type", "text": text.replace("\r\n", "\n")})
+    if not res.get("ok"):
+        die(f"typing failed: {res.get('error', 'no answer')}")
 
 
 class GuestInput:

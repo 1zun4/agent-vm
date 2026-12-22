@@ -256,12 +256,13 @@ def run_runtime(*args: str, check: bool = False, **kwargs: Any) -> subprocess.Co
         raise RuntimeError(f"{Path(runtime_bin()).name} does not answer") from None
 
 
-def systemctl(*args: str) -> subprocess.CompletedProcess[str]:
-    """Run `systemctl --user`.
+def systemctl(*args: str, user: bool = True) -> subprocess.CompletedProcess[str]:
+    """Run `systemctl`, for the user's own units unless `user` is false.
 
     @agent claude-opus-5-6
     """
-    return subprocess.run(["systemctl", "--user", *args], check=False, capture_output=True, text=True)
+    scope = ["--user"] if user else []
+    return subprocess.run(["systemctl", *scope, *args], check=False, capture_output=True, text=True)
 
 
 def die(message: str) -> None:
@@ -444,6 +445,24 @@ class Vm:
     @property
     def user(self) -> str:
         return str(self.state.get("user", "ci"))
+
+    @property
+    def label(self) -> str:
+        return str(self.state.get("label", self.name))
+
+    def stopping(self) -> bool:
+        """Whether the machine's unit is shutting it down right now."""
+        return bool(self.unit) and systemctl("is-active", str(self.unit)).stdout.strip() == "deactivating"
+
+    def occupied(self) -> str | None:
+        """What the machine is in use for while another system service runs it, so it cannot start here.
+
+        `state["occupied"]` maps those services to a text, for a mode that hands it the whole GPU for example.
+        """
+        for unit, use in self.state.get("occupied", {}).items():
+            if systemctl("is-active", unit, user=False).returncode == 0:
+                return str(use)
+        return None
 
     @property
     def shared_dir(self) -> Path:
