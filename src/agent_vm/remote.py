@@ -5,7 +5,6 @@ from __future__ import annotations
 import socket
 import subprocess
 import tempfile
-from pathlib import Path
 from typing import Any
 
 RELAY = r"""
@@ -67,6 +66,7 @@ RELAY_PATH = "agent-vm-relay.ps1"
 SSH_OPTIONS = (
     *("-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"),
     *("-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15"),
+    *("-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/agent-vm-%C", "-o", "ControlPersist=60"),
 )
 
 VIRTUAL_KEYS: dict[str, int] = {
@@ -82,30 +82,33 @@ VIRTUAL_KEYS: dict[str, int] = {
 }
 
 
-def connect(target: str, control: Path) -> socket.socket:
+def connect(target: str) -> socket.socket:
     """Copy the relay to `target`, start it over SSH and return a socket that speaks JSON lines with it.
 
     It runs from a file in the login user's home, which other users cannot write to, because Defender blocks scripts
     passed on the command line. It reads the raw stdin handle because `[Console]`'s input stream stops delivering over
     Windows OpenSSH.
 
-    All of it goes over one connection, which other processes share through the socket `control`: Windows OpenSSH 10
-    takes no new ones any more when a session ends just while another starts (PowerShell/Win32-OpenSSH#2501).
+    All processes of a user share one connection, because Windows OpenSSH 10 takes no new ones any more when a session
+    ends just while another starts (PowerShell/Win32-OpenSSH#2501). An empty command opens it, `scp` never does. It gets no
+    stdin, which is where an MCP server's requests come in.
 
     @agent claude-opus-5-6
     """
-    shared = ("-o", "ControlMaster=auto", "-o", f'ControlPath="{control}"', "-o", "ControlPersist=60")
     with tempfile.NamedTemporaryFile("w", suffix=".ps1") as script:
         script.write(RELAY)
         script.flush()
-        copy = ["scp", "-q", *SSH_OPTIONS, *shared, script.name, f"{target}:{RELAY_PATH}"]
-        copied = subprocess.run(copy, check=False, capture_output=True, text=True)
-    if copied.returncode != 0:
-        raise ConnectionError(f"{target}: {copied.stderr.strip() or 'copying the relay failed'}")
+        for step in (
+            ["ssh", *SSH_OPTIONS, target, "cd ."],
+            ["scp", "-q", *SSH_OPTIONS, script.name, f"{target}:{RELAY_PATH}"],
+        ):
+            done = subprocess.run(step, check=False, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            if done.returncode != 0:
+                raise ConnectionError(f"{target}: {done.stderr.strip() or f'{step[0]} failed'}")
     ours, theirs = socket.socketpair()
     subprocess.Popen(
         [
-            *("ssh", "-T", *SSH_OPTIONS, *shared, target),
+            *("ssh", "-T", *SSH_OPTIONS, target),
             f"powershell -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File {RELAY_PATH}",
         ],
         stdin=theirs,

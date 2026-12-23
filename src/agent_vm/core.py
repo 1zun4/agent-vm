@@ -158,6 +158,7 @@ if exist C:\OEM\mesa\systemwidedeploy.cmd (
 
 
 GUEST_BYTES = 64 << 20
+QUIET: dict[str, Any] = dict.fromkeys(("stdin", "stdout", "stderr"), subprocess.DEVNULL)
 
 
 def home_dir() -> Path:
@@ -848,7 +849,7 @@ class SshChannel(Channel):
     piece = 1 << 18
 
     def __init__(self, vm: Vm):
-        super().__init__(remote.connect(str(vm.ssh), vm.socket("ssh")))
+        super().__init__(remote.connect(str(vm.ssh)))
         self.name = vm.name
         self.path = vm.dir / "ctl" / "qga.lock"
         self.sock.settimeout(20)
@@ -865,6 +866,16 @@ class SshChannel(Channel):
         time.sleep(0.01)
         self.lock = take_lock(self.path, math.inf)
 
+    def lost(self) -> bool:
+        """Whether its SSH process ended, after a network failure or a restart of the machine."""
+        self.sock.setblocking(False)
+        try:
+            return not self.sock.recv(1, socket.MSG_PEEK)
+        except BlockingIOError:
+            return False
+        except OSError:
+            return True
+
 
 def ssh_agent(vm: Vm, timeout: float, patience: float) -> SshChannel:
     """Return the exclusively locked guest agent channel of a machine reached over SSH.
@@ -874,7 +885,9 @@ def ssh_agent(vm: Vm, timeout: float, patience: float) -> SshChannel:
     (vm.dir / "ctl").mkdir(parents=True, exist_ok=True)
     lock = take_lock(vm.dir / "ctl" / "qga.lock", patience)
     try:
-        ch = REMOTE_CHANNELS.get(vm.name) or REMOTE_CHANNELS.setdefault(vm.name, SshChannel(vm))
+        ch = REMOTE_CHANNELS.get(vm.name)
+        if ch is None or ch.lost():
+            ch = REMOTE_CHANNELS[vm.name] = SshChannel(vm)
     except Exception:
         lock.close()
         raise
@@ -978,7 +991,8 @@ def ssh_output(vm: Vm, command: str, timeout: float | None) -> tuple[int, bytes]
 
     @agent claude-opus-5-6
     """
-    with subprocess.Popen([*ssh_cmd(vm), command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as ssh:
+    streams = {**QUIET, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
+    with subprocess.Popen([*ssh_cmd(vm), command], **streams) as ssh:
         try:
             head = ["head", "-c", str(GUEST_BYTES)]
             output = subprocess.run(head, stdin=ssh.stdout, check=False, capture_output=True, timeout=timeout).stdout
@@ -1006,8 +1020,7 @@ def guest_ready(vm: Vm) -> bool:
     if vm.os == "macos":
         probe = [*ssh_cmd(vm), "true"]
         try:
-            done = subprocess.run(probe, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-            return done.returncode == 0
+            return subprocess.run(probe, check=False, timeout=15, **QUIET).returncode == 0
         except subprocess.TimeoutExpired:
             return False
     try:
@@ -1166,9 +1179,8 @@ def guest_exec(
                 if capture:
                     code, output = ssh_output(vm, command, timeout)
                     return code, output.decode("utf-8", "replace")
-                shown = None if stream else subprocess.DEVNULL
                 ssh = [*ssh_cmd(vm), command]
-                return subprocess.run(ssh, check=False, stdout=shown, stderr=shown, timeout=timeout).returncode
+                return subprocess.run(ssh, check=False, timeout=timeout, **({} if stream else QUIET)).returncode
         except subprocess.TimeoutExpired:
             print(f"agent-vm: timed out after {timeout} s", file=sys.stderr)
             return (124, "") if capture else 124
@@ -1523,7 +1535,7 @@ def power_off(vm: Vm, hurry: Callable[[], bool] = lambda: False) -> None:
     if agent is None and not hurry():
         ask = [*ssh_cmd(vm), OS_SPECS[vm.os]["off"]]
         with contextlib.suppress(subprocess.TimeoutExpired):
-            subprocess.run(ask, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            subprocess.run(ask, check=False, timeout=15, **QUIET)
         run_runtime("kill", "--signal", "TERM", vm.container, capture_output=True)
     try:
         deadline = time.monotonic() + 120

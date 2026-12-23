@@ -377,7 +377,7 @@ def far_machine(monkeypatch: pytest.MonkeyPatch, home: Path, answers: dict[str, 
     """
     asked: list[str] = []
 
-    def fake_connect(target: str, control: Path) -> socket.socket:
+    def fake_connect(target: str) -> socket.socket:
         asked.append(f"connected to {target}")
         ours, theirs = socket.socketpair()
 
@@ -405,7 +405,7 @@ def far_machine(monkeypatch: pytest.MonkeyPatch, home: Path, answers: dict[str, 
 
 
 def test_ssh_vm_speaks_the_guest_agent_protocol(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Verify a VM on another host runs commands over one reused SSH channel and is never started or stopped.
+    """Verify a VM on another host runs commands over one SSH channel until that is lost, and is never started or stopped.
 
     @agent claude-opus-5-6
     """
@@ -417,6 +417,9 @@ def test_ssh_vm_speaks_the_guest_agent_protocol(monkeypatch: pytest.MonkeyPatch,
     assert core.read_guest(vm, "C:\\missing") is None
     assert core.format_view(vm) == "far (windows): ssh Ada@far"
     assert asked.count("connected to Ada@far") == 1
+    core.REMOTE_CHANNELS["far"].sock.shutdown(socket.SHUT_RDWR)
+    assert core.guest_exec(vm, "exit 3", capture=True) == (3, "hi")
+    assert asked.count("connected to Ada@far") == 2
     for blocked in (lambda: core.up_vm("far"), lambda: core.down_vm("far")):
         with pytest.raises(SystemExit):
             blocked()
@@ -425,18 +428,33 @@ def test_ssh_vm_speaks_the_guest_agent_protocol(monkeypatch: pytest.MonkeyPatch,
 
 
 def test_a_machine_is_reached_over_one_connection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Verify the relay is copied and started through the same shared connection, which Windows' SSH server needs.
+    """Verify `ssh` opens the connection that `scp` and the relay then share, which Windows' SSH server needs.
+
+    None of them may read this process's stdin, where the requests of an agent come in.
 
     @agent claude-opus-5-6
     """
+    script = f'#!/bin/sh\necho %s "$@" >> "{tmp_path}/calls"\n[ "$1" = -T ] || cat\necho \'{{"return":{{}}}}\'\n'
     for name in ("scp", "ssh"):
-        (tmp_path / name).write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{tmp_path}/{name}.args"\necho \'{{"return":{{}}}}\'\n')
+        (tmp_path / name).write_text(script % name)
         (tmp_path / name).chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
-    with core.Channel(core.remote.connect("Ada@far", tmp_path / "ssh.sock")) as channel:
-        assert channel.read() == {"return": {}}
-    options = [(tmp_path / f"{name}.args").read_text().splitlines() for name in ("scp", "ssh")]
-    assert all(f'ControlPath="{tmp_path}/ssh.sock"' in args and "ControlMaster=auto" in args for args in options)
+    requests, agent = os.pipe()
+    os.write(agent, b"next request")
+    os.close(agent)
+    stdin = os.dup(0)
+    os.dup2(requests, 0)
+    try:
+        with core.Channel(core.remote.connect("Ada@far")) as channel:
+            assert channel.read() == {"return": {}}
+        assert os.read(0, 99) == b"next request"
+    finally:
+        os.dup2(stdin, 0)
+        os.close(stdin)
+        os.close(requests)
+    calls = (tmp_path / "calls").read_text().splitlines()
+    assert [call.split()[0] for call in calls] == ["ssh", "scp", "ssh"]
+    assert all("ControlMaster=auto -o ControlPath=~/.ssh/agent-vm-%C -o ControlPersist=60" in call for call in calls)
 
 
 def test_a_long_command_or_copy_leaves_the_machine_to_others(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -450,14 +468,14 @@ def test_a_long_command_or_copy_leaves_the_machine_to_others(monkeypatch: pytest
         return {"exited": seen.is_set(), "exitcode": 0}
 
     def write() -> dict[str, Any]:
-        time.sleep(0.05)
+        seen.wait(0.1)
         return {}
 
     answers = {"guest-ping": {}, "guest-exec": {"pid": 7}, "guest-exec-status": status}
     files = {"guest-file-open": 1, "guest-file-write": write, "guest-file-close": {}}
     vm, asked = far_machine(monkeypatch, tmp_path, {**answers, **files})
     installer = tmp_path / "setup.exe"
-    installer.write_bytes(b"x" * (2 << 20))
+    installer.write_bytes(b"x" * (24 << 20))
     for work in (lambda: core.guest_exec(vm, "build", timeout=5), lambda: core.copy_in(vm, str(installer), "setup.exe")):
         seen.clear()
         asked.clear()
@@ -465,7 +483,8 @@ def test_a_long_command_or_copy_leaves_the_machine_to_others(monkeypatch: pytest
         working.start()
         while not {"guest-exec-status", "guest-file-write"} & set(asked):
             time.sleep(0.01)
-        assert vm.running() and working.is_alive()
+        assert vm.running()
+        assert working.is_alive()
         seen.set()
         working.join()
     assert asked.index("guest-ping") < len(asked) - 1 - asked[::-1].index("guest-file-write")
