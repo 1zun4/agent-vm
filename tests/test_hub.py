@@ -526,7 +526,7 @@ def test_a_slow_start_is_announced_and_goes_on(monkeypatch: pytest.MonkeyPatch, 
     monkeypatch.setattr(core, "wait_ready", lambda vm, minutes: ready.wait(5))
     slow = live.boot("new-linux")
     assert slow["ok"] is False and "still starting" in slow["error"]
-    assert live.booted() == ["linux-1"]
+    wait_until(lambda: live.booted() == ["linux-1"])
     ready.set()
     assert live.boot("linux-1") == {"ok": True, "id": "linux-1"}
 
@@ -578,7 +578,7 @@ def test_a_vm_in_use_does_not_count_as_unused(live: Hub) -> None:
         chunk(video)
         live.age("linux-1", 31)
         live.guard.look(everything=True)
-    wait_until(lambda: not DISPLAYS)
+    wait_until(lambda: not DISPLAYS and not vm.busy())
     assert time.time() - vm.last_used() < 5
     live.age("linux-1", 29)
     live.guard.look(everything=True)
@@ -845,13 +845,14 @@ def test_a_unix_socket_serves_the_hub_without_a_port(tmp_path: Path) -> None:
             return client.recv(4096)
 
     try:
-        wait_until(path.is_socket, seconds=30)
+        with socket.socket(socket.AF_UNIX) as client:
+            wait_until(lambda: client.connect_ex(str(path)) == 0, seconds=30)
         known = f"Authorization: Bearer {TOKEN}"
         assert ask("/api/devices", known).startswith(b"HTTP/1.1 200")
         assert ask("/api/devices").startswith(b"HTTP/1.1 401")
         upgrade = ("Connection: Upgrade", "Upgrade: websocket", "Sec-WebSocket-Version: 13", "Sec-WebSocket-Key: " + "A" * 22 + "==")
         assert ask("/vendor/serve-sim/helper/ws?device=x", known, *upgrade).startswith(b"HTTP/1.1 101")
-        inodes = {link.readlink().name for link in Path(f"/proc/{served.pid}/fd").iterdir() if link.is_symlink()}
+        inodes = {link.resolve().name for link in Path(f"/proc/{served.pid}/fd").iterdir()}
         listening = [line.split()[9] for line in Path("/proc/net/tcp").read_text().splitlines()[1:] if line.split()[3] == "0A"]
         assert not inodes & {f"socket:[{inode}]" for inode in listening}
     finally:
