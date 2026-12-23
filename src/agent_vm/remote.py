@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import socket
 import subprocess
 import tempfile
@@ -66,7 +67,7 @@ RELAY_PATH = "agent-vm-relay.ps1"
 SSH_OPTIONS = (
     *("-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"),
     *("-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15"),
-    *("-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/agent-vm-%C", "-o", "ControlPersist=60"),
+    *("-o", "ControlMaster=auto", "-o", "ControlPersist=60"),
 )
 
 VIRTUAL_KEYS: dict[str, int] = {
@@ -91,16 +92,19 @@ def connect(target: str) -> socket.socket:
 
     All processes of a user share one connection, because Windows OpenSSH 10 takes no new ones any more when a session
     ends just while another starts (PowerShell/Win32-OpenSSH#2501). An empty command opens it, `scp` never does. It gets no
-    stdin, which is where an MCP server's requests come in.
+    stdin, which is where an MCP server's requests come in. Its socket has a short name of our own, because `%C` leaves only
+    35 characters for the path of the home folder.
 
     @agent claude-opus-5-6
     """
+    shared = hashlib.sha256(f"{socket.gethostname()} {target}".encode()).hexdigest()[:16]
+    options = (*SSH_OPTIONS, "-o", f"ControlPath=~/.ssh/agent-vm-{shared}")
     with tempfile.NamedTemporaryFile("w", suffix=".ps1") as script:
         script.write(RELAY)
         script.flush()
         for step in (
-            ["ssh", *SSH_OPTIONS, target, "cd ."],
-            ["scp", "-q", *SSH_OPTIONS, script.name, f"{target}:{RELAY_PATH}"],
+            ["ssh", *options, target, "cd ."],
+            ["scp", "-q", *options, script.name, f"{target}:{RELAY_PATH}"],
         ):
             done = subprocess.run(step, check=False, stdin=subprocess.DEVNULL, capture_output=True, text=True)
             if done.returncode != 0:
@@ -108,7 +112,7 @@ def connect(target: str) -> socket.socket:
     ours, theirs = socket.socketpair()
     subprocess.Popen(
         [
-            *("ssh", "-T", *SSH_OPTIONS, target),
+            *("ssh", "-T", *options, target),
             f"powershell -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File {RELAY_PATH}",
         ],
         stdin=theirs,

@@ -258,12 +258,15 @@ def run_runtime(*args: str, check: bool = False, **kwargs: Any) -> subprocess.Co
 
 
 def systemctl(*args: str, user: bool = True) -> subprocess.CompletedProcess[str]:
-    """Run `systemctl`, for the user's own units unless `user` is false.
+    """Run `systemctl`, for the user's own units unless `user` is false. A host without systemd runs none.
 
     @agent claude-opus-5-6
     """
     scope = ["--user"] if user else []
-    return subprocess.run(["systemctl", *scope, *args], check=False, capture_output=True, text=True)
+    try:
+        return subprocess.run(["systemctl", *scope, *args], check=False, capture_output=True, text=True)
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(args, 1, "", "this host has no systemd")
 
 
 def die(message: str) -> None:
@@ -419,8 +422,12 @@ class Vm:
         self.dir = runs_dir() / path_segment(name)
         self.container = f"vm-{name}"
         self.state: dict[str, Any] = {}
-        with contextlib.suppress(FileNotFoundError):
-            self.state = json.loads((self.dir / "state.json").read_text())
+        try:
+            self.state = dict(json.loads((self.dir / "state.json").read_text()))
+        except FileNotFoundError:
+            pass
+        except ValueError as error:
+            raise ValueError(f"{self.dir / 'state.json'}: {error}") from None
 
     @property
     def os(self) -> str:
@@ -856,12 +863,27 @@ class SshChannel(Channel):
         self.name = vm.name
         self.path = vm.dir / "ctl" / "qga.lock"
         self.sock.settimeout(20)
-        self.read()
+        try:
+            self.read()
+        except ValueError:
+            raise ConnectionError(f"{vm.ssh}: its shell prints something of its own when it starts") from None
 
-    def __exit__(self, kind: type[BaseException] | None, *_: object) -> None:
-        if kind is not None and not issubclass(kind, RuntimeError):
-            REMOTE_CHANNELS.pop(self.name, None)
+    def call(self, command: str, **arguments: Any) -> Any:
+        """Close the channel when an answer stays out, or whoever calls next would take it for its own.
+
+        Nothing else closes it, because the commands of every other user run in it.
+        """
+        if self.sock.fileno() < 0:
+            raise ConnectionError(f"the connection to {self.name} was lost")
+        try:
+            return super().call(command, **arguments)
+        except RuntimeError:
+            raise
+        except BaseException:
             self.sock.close()
+            raise
+
+    def __exit__(self, *_: object) -> None:
         self.release()
 
     def share(self) -> None:
@@ -870,9 +892,9 @@ class SshChannel(Channel):
         self.lock = take_lock(self.path, math.inf)
 
     def lost(self) -> bool:
-        """Whether its SSH process ended, after a network failure or a restart of the machine."""
-        self.sock.setblocking(False)
+        """Whether it was closed or its SSH process ended, after a network failure or a restart of the machine."""
         try:
+            self.sock.setblocking(False)
             return not self.sock.recv(1, socket.MSG_PEEK)
         except BlockingIOError:
             return False
@@ -1027,7 +1049,7 @@ def guest_ready(vm: Vm) -> bool:
         except subprocess.TimeoutExpired:
             return False
     try:
-        with qga(vm, timeout=5, patience=4) as ch:
+        with qga(vm, timeout=5) as ch:
             ch.call("guest-ping")
         return True
     except (OSError, RuntimeError, ConnectionError, ValueError):
@@ -1228,6 +1250,8 @@ def desktop_exec(
 ) -> int | tuple[int, str]:
     """Run a command as user `ci` inside the logged-in graphical desktop session.
 
+    In Windows, what detached and failed ones left behind goes away after a day.
+
     @agent gemini-4-neon
     @agent claude-opus-5-6
     """
@@ -1247,7 +1271,12 @@ def desktop_exec(
 
     job = f"vm-{time.time_ns()}"
     folder = f"C:\\ProgramData\\vm-desktop\\{job}"
-    guest_exec(vm, f"New-Item -ItemType Directory -Force '{folder}' | Out-Null", stream=False)
+    prepare = (
+        f"New-Item -ItemType Directory -Force '{folder}' | Out-Null; "
+        f"Get-ChildItem '{folder}\\..' | Where-Object LastWriteTime -lt (Get-Date).AddDays(-1) | "
+        f"Remove-Item -Recurse -Force -ErrorAction SilentlyContinue"
+    )
+    guest_exec(vm, prepare, stream=False)
     start_dir = f"Set-Location -LiteralPath '{cwd}'" if cwd else "Set-Location $env:USERPROFILE"
     command_file = (
         f"{start_dir}\r\n{command}\r\n"
@@ -1458,7 +1487,11 @@ def up_vm(
     if vm.running():
         die(f"{name} is already running; inspect with `agent-vm view {name}`")
     if vm.ssh:
-        die(f"{name} does not answer at {vm.ssh}; start it on its own host")
+        try:
+            with qga(vm):
+                return vm
+        except (OSError, RuntimeError, ValueError) as error:
+            die(f"{name} does not answer; if it is off, start it on its own host. {error}")
     if vm.unit:
         if fresh or from_snapshot:
             die(f"{name} is run by {vm.unit} and keeps its own disk")

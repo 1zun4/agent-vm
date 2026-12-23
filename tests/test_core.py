@@ -355,6 +355,17 @@ def test_unit_vm_is_started_stopped_and_never_deleted(monkeypatch: pytest.Monkey
             blocked()
 
 
+def test_a_host_without_systemd_runs_no_unit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify a machine run by a unit is off there, instead of an error for every list.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setenv("PATH", str(tmp_path))
+    vm = core.Vm("desk")
+    vm.state = {"os": "windows", "unit": "desk.service", "occupied": {"desk-gpu.service": "it has the whole GPU"}}
+    assert not vm.running() and not vm.stopping() and vm.occupied() is None
+
+
 def test_unit_vm_screen_is_captured_in_the_guest(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Verify unit VMs are captured through the guest helper instead of QMP or VNC, on a 5K monitor too.
 
@@ -382,7 +393,7 @@ def far_machine(monkeypatch: pytest.MonkeyPatch, home: Path, answers: dict[str, 
         ours, theirs = socket.socketpair()
 
         def serve() -> None:
-            with theirs, theirs.makefile("rw") as stream:
+            with core.contextlib.suppress(BrokenPipeError), theirs, theirs.makefile("rw") as stream:
                 stream.write('{"return":{}}\n')
                 stream.flush()
                 for line in stream:
@@ -430,7 +441,8 @@ def test_ssh_vm_speaks_the_guest_agent_protocol(monkeypatch: pytest.MonkeyPatch,
 def test_a_machine_is_reached_over_one_connection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Verify `ssh` opens the connection that `scp` and the relay then share, which Windows' SSH server needs.
 
-    None of them may read this process's stdin, where the requests of an agent come in.
+    None of them may read this process's stdin, where the requests of an agent come in. The name of their socket leaves room
+    for a long home folder: a Unix socket's path has 107 characters at most, 17 of them added by `ssh`.
 
     @agent claude-opus-5-6
     """
@@ -454,7 +466,9 @@ def test_a_machine_is_reached_over_one_connection(monkeypatch: pytest.MonkeyPatc
         os.close(requests)
     calls = (tmp_path / "calls").read_text().splitlines()
     assert [call.split()[0] for call in calls] == ["ssh", "scp", "ssh"]
-    assert all("ControlMaster=auto -o ControlPath=~/.ssh/agent-vm-%C -o ControlPersist=60" in call for call in calls)
+    [path] = {word for call in calls for word in call.split() if word.startswith("ControlPath=~/.ssh/agent-vm-")}
+    assert len(path) - len("ControlPath=~") < 40
+    assert all("ControlMaster=auto -o ControlPersist=60" in call for call in calls)
 
 
 def test_a_long_command_or_copy_leaves_the_machine_to_others(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -490,22 +504,23 @@ def test_a_long_command_or_copy_leaves_the_machine_to_others(monkeypatch: pytest
     assert asked.index("guest-ping") < len(asked) - 1 - asked[::-1].index("guest-file-write")
 
 
-def test_looks_at_a_machine_that_is_off_do_not_pile_up(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Verify a look gives up while an earlier one still tries to connect, so a hub gets no thread more with each list.
+def test_a_vm_is_in_use_while_a_command_runs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify a hub never takes it for unused, also between two looks at the command, and that one out of time is killed.
 
     @agent claude-opus-5-6
     """
-    vm, asked = far_machine(monkeypatch, tmp_path, {})
-    monkeypatch.setattr(core, "take_lock", lambda path, patience, take=core.take_lock: take(path, patience / 20))
-    (vm.dir / "ctl").mkdir()
-    with (vm.dir / "ctl" / "qga.lock").open("w") as connecting:
-        fcntl.flock(connecting, fcntl.LOCK_EX)
-        assert not vm.running()
-    assert not asked
+    vm, asked = far_machine(monkeypatch, tmp_path, {"guest-exec": {"pid": 7}, "guest-exec-status": {"exited": False}})
+    busy: list[bool] = []
+    monkeypatch.setattr(core.time, "sleep", lambda _seconds: busy.append(vm.busy()))
+    assert core.guest_exec(vm, "build", timeout=0.1) == 124
+    assert busy and all(busy)
+    assert asked.count("guest-exec") == 2
 
 
-def test_a_shared_channel_has_one_user_at_a_time() -> None:
+def test_a_shared_channel_has_one_user_at_a_time(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Verify the next thread keeps its lock when it gets the channel at the very moment the last one lets go.
+
+    A copy that let others have their turn has the channel alone again afterwards.
 
     @agent claude-opus-5-6
     """
@@ -515,6 +530,54 @@ def test_a_shared_channel_has_one_user_at_a_time() -> None:
     channel.__exit__(None)
     assert channel.lock is following
     following.close.assert_not_called()
+
+    vm, _ = far_machine(monkeypatch, tmp_path, {})
+    with core.qga(vm) as copying:
+        copying.share()
+        with pytest.raises(TimeoutError):
+            core.take_lock(vm.dir / "ctl" / "qga.lock", 0)
+
+
+def test_only_a_lost_answer_closes_the_connection_others_use(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify a local file that cannot be written ends nobody's command, and a late answer goes to nobody else.
+
+    @agent claude-opus-5-6
+    """
+    late = threading.Event()
+    answers = {"guest-ping": {}, "guest-file-open": 1, "guest-file-close": {}, "guest-exec": lambda: late.wait(5) and {"pid": 7}}
+    vm, asked = far_machine(monkeypatch, tmp_path, answers)
+    with pytest.raises(IsADirectoryError):
+        core.copy_out(vm, "C:\\log.txt", str(tmp_path))
+    assert vm.running() and asked.count("connected to Ada@far") == 1
+    with core.qga(vm) as channel:
+        channel.sock.settimeout(0.1)
+        with pytest.raises(TimeoutError):
+            channel.call("guest-exec")
+        with pytest.raises(ConnectionError, match="the connection to far was lost"):
+            channel.call("guest-file-close")
+    late.set()
+    assert vm.running() and asked.count("connected to Ada@far") == 2
+
+
+def test_why_a_machine_does_not_answer_is_told(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify another host key or a shell with a greeting is not taken for a machine that is off.
+
+    @agent claude-opus-5-6
+    """
+    far_machine(monkeypatch, tmp_path, {})
+    refusal = ConnectionError("Ada@far: Host key verification failed.")
+    monkeypatch.setattr(core.remote, "connect", mock.Mock(side_effect=refusal))
+    with pytest.raises(SystemExit, match="far does not answer; .* Host key verification failed"):
+        core.up_vm("far")
+
+    def greeted(_target: str) -> socket.socket:
+        ours, theirs = socket.socketpair()
+        theirs.sendall(b"Welcome back, Ada!\n")
+        return ours
+
+    monkeypatch.setattr(core.remote, "connect", greeted)
+    with pytest.raises(SystemExit, match="Ada@far: its shell prints something of its own"):
+        core.up_vm("far")
 
 
 def test_guest_input_events_for_ssh_vms(monkeypatch: pytest.MonkeyPatch) -> None:

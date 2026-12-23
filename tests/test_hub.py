@@ -241,7 +241,8 @@ def live(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Hub]:
     monkeypatch.setattr(core, "wait_ready", lambda vm, minutes: None)
     monkeypatch.setattr(core, "host_memory", lambda: (30 * GIB, 32 * GIB))
     monkeypatch.setattr(hub, "capture_image", lambda vm: Image.new("RGB", (320, 200), "teal"))
-    monkeypatch.setattr(hub, "STOPPED", {})
+    for memory in ("STOPPED", "LOOKS", "ANSWERED"):
+        monkeypatch.setattr(hub, memory, {})
     running = Hub(tmp_path, runtime, screen)
     running.guard.since = 0
     yield running
@@ -441,6 +442,21 @@ def test_memory_that_shrinks_fast_counts_as_gone(monkeypatch: pytest.MonkeyPatch
         monkeypatch.setattr(core, "host_memory", lambda available=available: (int(available * GIB), 32 * GIB))
         live.guard.look()
         assert len(live.runtime.running) == running
+
+
+def test_a_slow_runtime_does_not_switch_the_memory_check_off(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify the check waits longer for an answer than a list does, because a host without memory is slow.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    monkeypatch.setattr(core, "run_runtime", lambda *args, **how: time.sleep(0.1) or live.runtime(*args, **how))
+    monkeypatch.setattr(core, "host_memory", lambda: (GIB // 2, 32 * GIB))
+    monkeypatch.setattr(hub, "LOOK_SECONDS", 0.02)
+    with pytest.raises(HTTPError):
+        live.booted()
+    live.guard.look()
+    assert not live.runtime.running
 
 
 def test_a_vm_that_does_not_stop_lets_the_others_go_first(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
@@ -1133,16 +1149,42 @@ def test_the_hub_never_stops_a_permanent_machine_by_itself(
 def test_a_machine_that_gives_no_answer_does_not_hold_up_the_list(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
     """Verify a computer on another host that is off or hangs counts as off, while the other VMs are shown.
 
+    One that answered a moment ago is only busy, and no list asks it again before it has.
+
     @agent claude-opus-5-6
     """
     live.boot("new-linux")
     folder = live.home / "runs" / "far"
     folder.mkdir()
     (folder / "state.json").write_text(json.dumps({"os": "windows", "ssh": "Sam@far", "user": "Sam"}))
-    answered = threading.Event()
-    monkeypatch.setattr(core, "guest_ready", lambda vm: answered.wait(9))
-    begun = time.monotonic()
+    looks: list[str] = []
+    answers = threading.Event()
+    monkeypatch.setattr(core, "guest_ready", lambda vm: looks.append(vm.name) or answers.wait(9))
+    monkeypatch.setattr(hub, "LOOK_SECONDS", 0.3)
     assert live.booted() == ["linux-1"]
-    assert time.monotonic() - begun < 6
-    answered.set()
+    assert live.booted() == ["linux-1"] and looks == ["far"]
+    answers.set()
+    wait_until(lambda: live.booted() == ["far", "linux-1"])
+    answers.clear()
     assert live.booted() == ["far", "linux-1"]
+    monkeypatch.setitem(hub.ANSWERED, "far", time.monotonic() - 61)
+    assert live.booted() == ["linux-1"]
+    answers.set()
+
+
+@pytest.mark.parametrize(
+    ("state", "mistake"),
+    [({}, "KeyError('os')"), ({"os": "win11"}, "KeyError('win11')"), ({"os": "windows", "occupied": ["gpu.service"]}, "AttributeError")],
+)
+def test_a_mistake_in_a_state_written_by_hand_hides_no_other_vm(live: Hub, state: dict[str, Any], mistake: str) -> None:
+    """Verify the machine is listed as off with what is wrong, next to the VMs that run.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    folder = live.home / "runs" / "desk"
+    folder.mkdir()
+    (folder / "state.json").write_text(json.dumps({**state, "unit": "desk.service", "label": "Desk"}))
+    shown = {device["id"]: device for device in live.json("/api/devices")["simulators"]}
+    assert shown["linux-1"]["booted"]
+    assert shown["desk"]["name"] == "Desk" and not shown["desk"]["booted"] and mistake in shown["desk"]["version"]
