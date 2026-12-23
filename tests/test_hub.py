@@ -930,6 +930,9 @@ class Computer:
             core.die("pasting failed: the clipboard is busy")
         self.events.append({"type": "paste", "data": text})
 
+    def letter(self, vm: core.Vm, letter: str) -> None:
+        self.events.append({"type": "letter", "data": letter})
+
     def __enter__(self) -> Self:
         return self
 
@@ -955,6 +958,7 @@ def computer(monkeypatch: pytest.MonkeyPatch, live: Hub) -> Computer:
     monkeypatch.setattr(display, "capture_desktop", machine.picture)
     monkeypatch.setattr(display, "controls", lambda vm: machine)
     monkeypatch.setattr(display, "paste_text", machine.paste)
+    monkeypatch.setattr(display, "type_letter", machine.letter)
     return machine
 
 
@@ -1005,13 +1009,14 @@ def test_a_permanent_machine_is_watched_and_driven_from_inside(live: Hub, comput
         viewer.send(message(hub.KEY, type="up", usage=0x05))
         assert json.loads(viewer.recv()[1:]) == {"requestId": 7, "ok": True}
         assert json.loads(viewer.recv()[1:]) == {"requestId": 8, "ok": False}
-        last = {"type": "key", "data": {"down": False, "key": {"type": "qcode", "data": "b"}}}
-        wait_until(lambda: last in computer.events)
+        viewer.send(message(hub.PASTE, requestId=9, text="ä"))
+        assert json.loads(viewer.recv()[1:]) == {"requestId": 9, "ok": True}
+        wait_until(lambda: computer.events[-1] == {"type": "letter", "data": "ä"})
     assert {"type": "abs", "data": {"axis": "y", "value": 32767}} in computer.events
     pressed = [e["data"] for e in computer.events if e["type"] == "btn"]
     assert pressed == [{"button": "left", "down": True}, {"button": "left", "down": False}]
-    typed = [e["data"] if e["type"] == "paste" else (e["data"]["key"]["data"], e["data"]["down"]) for e in computer.events[-5:]]
-    assert typed == [("a", True), ("a", False), "Grüße, z!", ("b", True), ("b", False)]
+    typed = [(e["data"]["key"]["data"], e["data"]["down"]) if e["type"] == "key" else e["data"] for e in computer.events[-6:]]
+    assert typed == [("a", True), ("a", False), "Grüße, z!", ("b", True), ("b", False), "ä"]
 
 
 def test_a_viewer_who_leaves_a_busy_machine_holds_no_key_down(live: Hub, computer: Computer) -> None:

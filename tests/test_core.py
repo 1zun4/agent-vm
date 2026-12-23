@@ -530,6 +530,9 @@ def test_guest_input_events_for_ssh_vms(monkeypatch: pytest.MonkeyPatch) -> None
     vm_input.pointer(vm, 100, 50, ["left"])
     vm_input.send_keys(vm, [["ctrl", "a"]])
     vm_input.pointer(vm, 100, 50, ["wheel-down"])
+    with vm_input.controls(vm) as channel:
+        channel.call("input-send-event", events=[{"type": "letter", "data": "ä"}])
+    assert sent.pop() == {"op": "input", "events": [{"letter": "ä"}]}
     assert sent == [
         {
             "op": "input",

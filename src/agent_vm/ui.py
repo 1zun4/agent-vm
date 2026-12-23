@@ -69,6 +69,13 @@ public static class Win32Focus {
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, int x, int y, int data, UIntPtr extra);
     [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
+    [DllImport("user32.dll")] static extern uint MapVirtualKeyEx(uint code, uint type, IntPtr layout);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr process);
+    [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint thread);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern short VkKeyScanEx(char letter, IntPtr layout);
+    [DllImport("user32.dll")] static extern uint SendInput(uint count, Typed[] inputs, int size);
+    [StructLayout(LayoutKind.Explicit, Size = 40)]
+    struct Typed { [FieldOffset(0)] public uint type; [FieldOffset(10)] public ushort letter; [FieldOffset(12)] public uint flags; }
     public static void Move(int x, int y) { mouse_event(0x8001, x * 2 + 1, y * 2 + 1, 0, UIntPtr.Zero); }
     public static void Button(string name, bool down) {
         if (name.StartsWith("wheel")) { if (down) mouse_event(0x0800, 0, 0, name == "wheel-up" ? 120 : -120, UIntPtr.Zero); return; }
@@ -79,6 +86,20 @@ public static class Win32Focus {
         bool extended = (key >= 0x21 && key <= 0x28) || key == 0x2D || key == 0x2E || (key >= 0x5B && key <= 0x5D)
             || key == 0x6F || key == 0x90 || key == 0xA3 || key == 0xA5;
         keybd_event((byte)key, (byte)MapVirtualKey((uint)key, 0), (extended ? 1u : 0u) | (down ? 0u : 2u), UIntPtr.Zero);
+    }
+    public static void Letter(char letter) {
+        IntPtr layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero));
+        int found = VkKeyScanEx(letter, layout);
+        int key = found & 0xFF;
+        if (found < 0 || found > 0x7FF || MapVirtualKeyEx((uint)key, 2, layout) > 0xFFFF) {
+            SendInput(2, new[] { new Typed { type = 1, letter = letter, flags = 4 }, new Typed { type = 1, letter = letter, flags = 6 } }, 40);
+            return;
+        }
+        for (int bit = 0; bit < 3; bit++) if ((found & (0x100 << bit)) != 0) Key(0x10 + bit, true);
+        Key(key, true);
+        System.Threading.Thread.Sleep(15);
+        Key(key, false);
+        for (int bit = 0; bit < 3; bit++) if ((found & (0x100 << bit)) != 0) Key(0x10 + bit, false);
     }
     public static void Focus(long hwndVal) {
         IntPtr h = new IntPtr(hwndVal);
@@ -345,6 +366,7 @@ function Handle-FocusWindow($req) {
 function Handle-Input($req) {
     foreach ($event in $req.events) {
         if ($null -ne $event.key) { [Win32Focus]::Key($event.key, $event.down) }
+        elseif ($event.letter) { [Win32Focus]::Letter($event.letter) }
         elseif ($event.button) { [Win32Focus]::Button($event.button, $event.down) }
         else { [Win32Focus]::Move($event.x, $event.y) }
         Start-Sleep -Milliseconds 15
@@ -982,6 +1004,14 @@ def paste_text(vm: Vm, text: str) -> None:
     res = _windows_rpc(vm, {"op": "paste", "text": text.replace("\r\n", "\n").replace("\n", "\r\n")})
     if not res.get("ok"):
         die(f"pasting failed: {res.get('error', 'no answer')}")
+
+
+def type_letter(vm: Vm, letter: str) -> None:
+    """Type one character into the focused Windows control, with the keys it has on that control's keyboard layout.
+
+    @agent claude-opus-5-6
+    """
+    _windows_rpc(vm, {"op": "input", "events": [{"letter": letter}]})
 
 
 class GuestInput:

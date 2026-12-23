@@ -16,7 +16,7 @@ from PIL import Image
 from .core import Vm
 from .input import SHIFTED, controls, qcode
 from .screen import check_size, paint, strips
-from .ui import capture_desktop, paste_text
+from .ui import capture_desktop, paste_text, type_letter
 
 RAW, DESKTOP_SIZE, LED_STATE = 0, -223, -261
 LEFT, RIGHT, WHEEL_UP, WHEEL_DOWN = 1, 4, 8, 16
@@ -248,6 +248,9 @@ class GuestDisplay(Display):
     async def type(self, text: str) -> bool:
         if self.vm.os != "windows":
             return await super().type(text)
+        if len(text) == 1 and text != "\n":
+            self.inputs.put_nowait([{"type": "letter", "data": text}])
+            return True
         pasted = asyncio.get_running_loop().create_future()
         self.inputs.put_nowait((text, pasted))
         await asyncio.wait({pasted, self.connection}, return_when=asyncio.FIRST_COMPLETED)
@@ -292,6 +295,9 @@ class GuestDisplay(Display):
                 kind, data = events[0]["type"], events[0]["data"]
                 if kind == "abs":
                     place = events
+                if kind == "letter" and not self.vm.ssh:
+                    type_letter(self.vm, data)
+                    continue
                 channel.call("input-send-event", events=events)
                 if kind == "btn" and data["down"] and not self.vm.ssh:
                     time.sleep(0.01 if data["button"].startswith("wheel") else 0.06)

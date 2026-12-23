@@ -145,4 +145,6 @@ def guest_events(qmp_events: list[dict[str, Any]]) -> list[dict[str, Any]]:
             events.append({"button": data["button"], "down": data["down"]})
         elif kind == "key":
             events.append({"key": virtual_key(data["key"]["data"]), "down": data["down"]})
+        elif kind == "letter":
+            events.append({"letter": data})
     return events
