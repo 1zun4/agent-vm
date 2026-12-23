@@ -28,6 +28,7 @@ docs/media/      Recorded Windows, Linux, and macOS demo GIFs
 
 - Containers start only in `core.start_vm`: it holds the start lock, checks `limits.refusal`, caps memory with swap equal to it and sets `--oom-score-adj 1000`. A path around it can run the host out of memory.
 - Whatever keeps a VM busy without a `ctl/*.lock` held or touched has to run in `Vm.in_use()`, or the hub stops the VM as unused.
+- A guest chooses the size of its screen, its output and its files. Bound them before they are held in memory, the hub may have only 512 MiB.
 - The hub's routes, chunk tags and message bytes belong to expo-device-hub's API as T3 Code speaks it. `platform` stays `ios`: released T3 clients reject any other value for a PC.
 
 ## Checks

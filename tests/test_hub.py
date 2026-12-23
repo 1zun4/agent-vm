@@ -26,6 +26,7 @@ from websockets.sync.client import ClientConnection, connect
 from agent_vm import core, hub
 from agent_vm.display import DISPLAYS, LED_STATE
 from agent_vm.limits import GIB
+from agent_vm.screen import vnc_capture_image
 
 TOKEN = "t" * 40
 
@@ -515,6 +516,26 @@ def test_a_vm_stays_while_its_snapshot_is_saved_or_restored(monkeypatch: pytest.
     assert len(copies) == 4
     assert live.booted() == ["linux-1", "linux-2", "linux-3"]
     assert (live.home / "runs" / "linux-1" / "storage" / "golden.json").exists()
+
+
+def test_a_screen_too_large_to_hold_is_not_read(live: Hub) -> None:
+    """Verify a guest that sets a huge resolution gets an answer that says so, and costs the hub no memory.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    live.screen.width, live.screen.height = 8192, 7168
+    reason = "its screen of 8192x7168 is too large to show"
+    with live.video("linux-1") as video:
+        while (last := chunk(video))[0] != hub.END:
+            assert last == (hub.KEEP_ALIVE, b"")
+        assert json.loads(last[1]) == {"reason": reason}
+    with live.control("linux-1") as viewer, pytest.raises(ConnectionClosed) as closed:
+        viewer.recv()
+    assert closed.value.rcvd.reason == reason
+    with pytest.raises(RuntimeError, match="8192x7168 is too large"):
+        vnc_capture_image(live.screen.server_address[1])
+    assert live.booted() == ["linux-1"]
 
 
 def test_nothing_answers_without_the_token(live: Hub) -> None:

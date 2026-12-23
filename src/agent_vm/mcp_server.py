@@ -19,6 +19,7 @@ from .input import pointer, qcode, resolve_target, run_batch, send_keys, text_ke
 from .input import scroll as do_scroll
 from .screen import (
     ACTIVE_RECORDERS,
+    MAX_FRAMES,
     SessionRecorder,
     capture_image,
     check_changed,
@@ -912,7 +913,8 @@ def vm_record_stop(name: str, output: str, width: int = 960) -> str:
         raise VmError(f"no active recording on {name}; call vm_record_start first")
     (path, count), _ = _call(rec.stop_and_save, output, width=width)
     size_kb = path.stat().st_size / 1024
-    return f"saved {path} ({count} frames, {size_kb:.0f} KB)"
+    full = "; it was full, what came after that is missing" if count == MAX_FRAMES else ""
+    return f"saved {path} ({count} frames, {size_kb:.0f} KB){full}"
 
 
 def main() -> None:

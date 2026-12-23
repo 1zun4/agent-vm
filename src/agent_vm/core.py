@@ -148,6 +148,9 @@ if exist C:\OEM\mesa\systemwidedeploy.cmd (
 """
 
 
+GUEST_BYTES = 64 << 20
+
+
 def home_dir() -> Path:
     """Return the root data directory for golden images, snapshots, runs, and caches.
 
@@ -589,7 +592,7 @@ def connect_unix(path: Path, timeout: float = 30) -> socket.socket:
 
 
 class Channel:
-    """JSON-line RPC channel over a QMP or QGA Unix socket.
+    """JSON-line RPC channel over a QMP or QGA Unix socket. A line may have 64 MiB, because the guest fills this memory.
 
     @agent gemini-4-neon
     @agent claude-opus-5-6
@@ -606,6 +609,8 @@ class Channel:
             if not chunk:
                 raise ConnectionError("socket closed")
             self.buf += chunk
+            if len(self.buf) > GUEST_BYTES:
+                raise ConnectionError("the guest sent more than 64 MiB at once")
         line, self.buf = self.buf.split(b"\n", 1)
         return json.loads(line) if line.strip() else self.read()
 
@@ -873,16 +878,17 @@ def write_guest(vm: Vm, path: str, data: bytes) -> None:
 
 
 def read_guest(vm: Vm, path: str) -> bytes | None:
-    """Read a file from a QGA-enabled guest, returning None if unreadable or missing.
+    """Read a file from a QGA-enabled guest, at most its first 64 MiB, returning None if unreadable or missing.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     try:
         with qga(vm, timeout=30) as ch:
             handle = ch.call("guest-file-open", path=path, mode="rb")
             data = bytearray()
             try:
-                while True:
+                while len(data) < GUEST_BYTES:
                     part = ch.call("guest-file-read", handle=handle, count=1 << 20)
                     data += base64.b64decode(part.get("buf-b64", ""))
                     if part.get("eof"):
@@ -1072,7 +1078,7 @@ def copy_in(vm: Vm, src: str, dest: str) -> None:
             guest_exec(vm, f"mkdir -p {shlex.quote(dest)}", stream=False)
             subprocess.run([*scp_cmd(vm), "-r", f"{src_path}/.", f"ci@127.0.0.1:{dest}"], check=True)
             return
-        with tempfile.NamedTemporaryFile(suffix=".tar") as tmp:
+        with tempfile.NamedTemporaryFile(suffix=".tar", dir=vm.dir) as tmp:
             with tarfile.open(tmp.name, "w") as tf:
                 for child in src_path.iterdir():
                     tf.add(child, arcname=child.name)

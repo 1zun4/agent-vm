@@ -16,6 +16,7 @@ from .input import drag as do_drag
 from .input import pointer, qcode, resolve_target, run_batch, send_keys, text_keys
 from .input import scroll as do_scroll
 from .screen import (
+    MAX_FRAMES,
     PeriodicShotRecorder,
     RecordedFrame,
     capture_image,
@@ -390,6 +391,8 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     vm = core.need_vm(args.name)
     frames: list[RecordedFrame] = []
     count = max(1, int(args.seconds / args.every))
+    if args.gif and count > MAX_FRAMES:
+        core.die(f"a recording holds {MAX_FRAMES} frames and not {count}; raise --every or lower --seconds")
     for _ in range(count):
         img = capture_image(vm)
         if args.gif:

@@ -13,6 +13,7 @@ from typing import Any
 from PIL import Image
 
 from .core import Vm
+from .screen import check_size, paint, strips
 
 RAW, DESKTOP_SIZE, LED_STATE = 0, -223, -261
 
@@ -26,6 +27,7 @@ class Display:
     def __init__(self, port: int):
         self.viewers = 0
         self.phone = False
+        self.trouble = ""
         self.size = (0, 0)
         self.image = Image.new("RGB", (1, 1))
         self.frame = b""
@@ -44,6 +46,8 @@ class Display:
             await self.follow(reader, self.writer)
         except (OSError, EOFError):
             pass
+        except RuntimeError as error:
+            self.trouble = str(error)
         finally:
             if self.writer:
                 self.writer.close()
@@ -71,23 +75,24 @@ class Display:
             size, painted = self.size, await self.update(read)
             incremental = int(self.size == size)
             if painted:
-                self.frame = await asyncio.to_thread(self.paint, painted)
+                self.frame = await asyncio.to_thread(self.encode)
                 self.number += 1
                 self.changed.set()
                 self.changed = asyncio.Event()
             await asyncio.sleep(max(0.0, 0.08 - (time.monotonic() - started)))
 
     def resize(self, width: int, height: int) -> None:
+        check_size(width, height)
         self.size, self.image = (width, height), Image.new("RGB", (width, height))
 
-    async def update(self, read: Callable[[int], Any]) -> list[tuple[int, int, int, int, bytes]]:
-        """Read up to the next framebuffer update and return the rectangles it paints."""
+    async def update(self, read: Callable[[int], Any]) -> bool:
+        """Read up to the next framebuffer update, paint it and return whether anything changed."""
         while kind := (await read(1))[0]:
             if kind == 1:
                 await read(6 * struct.unpack(">xxxH", await read(5))[0])
             elif kind == 3:
                 await read(struct.unpack(">xxxI", await read(7))[0])
-        painted = []
+        painted = False
         for _ in range(struct.unpack(">xH", await read(3))[0]):
             x, y, width, height, encoding = struct.unpack(">HHHHi", await read(12))
             if encoding == DESKTOP_SIZE:
@@ -95,12 +100,12 @@ class Display:
             elif encoding == LED_STATE:
                 await read(1)
             else:
-                painted.append((x, y, width, height, await read(width * height * 4)))
+                painted = True
+                for top, rows in strips(y, width, height):
+                    paint(self.image, (x, top, width, rows), await read(width * rows * 4))
         return painted
 
-    def paint(self, rectangles: list[tuple[int, int, int, int, bytes]]) -> bytes:
-        for x, y, width, height, pixels in rectangles:
-            self.image.paste(Image.frombuffer("RGB", (width, height), pixels, "raw", "BGRX", 0, 1), (x, y))
+    def encode(self) -> bytes:
         out = io.BytesIO()
         self.image.save(out, "JPEG", quality=70)
         return out.getvalue()

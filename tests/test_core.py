@@ -534,3 +534,69 @@ def test_every_key_is_up_when_typing_returns(monkeypatch: pytest.MonkeyPatch) ->
         ("input-send-event", [("minus", True)]),
         ("input-send-event", [("minus", False)]),
     ]
+
+
+def test_a_guest_cannot_fill_the_memory_of_this_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify an endless answer of the guest agent is cut off, and an endless file is read up to the limit.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setattr(core, "GUEST_BYTES", 5000)
+    ours, theirs = socket.socketpair()
+
+    def flood() -> None:
+        with theirs, core.contextlib.suppress(OSError):
+            while True:
+                theirs.sendall(b"x" * 1000)
+
+    threading.Thread(target=flood, daemon=True).start()
+    with core.Channel(ours) as channel, pytest.raises(ConnectionError, match="the guest sent more than"):
+        channel.call("guest-exec-status", pid=1)
+
+    agent = mock.MagicMock()
+    agent.__enter__.return_value.call = lambda command, **_: {"buf-b64": base64.b64encode(b"y" * 1000).decode(), "eof": False}
+    monkeypatch.setattr(core, "qga", lambda vm, timeout: agent)
+    assert core.read_guest(mock.Mock(), "/dev/zero") == b"y" * 5000
+
+
+def test_a_folder_is_packed_next_to_the_vm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify copying a folder in does not fill /tmp, which is memory on many desktops.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
+    vm = core.Vm("linux-1")
+    vm.state = {"os": "linux"}
+    vm.save()
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "run.sh").touch()
+    packed = []
+    channel = mock.MagicMock()
+    monkeypatch.setattr(core, "qga", lambda *_, **__: channel)
+    monkeypatch.setattr(core, "guest_exec", lambda *_, **__: packed.extend(vm.dir.glob("*.tar")) or 0)
+    core.copy_in(vm, str(tmp_path / "app"), "/opt/app")
+    assert packed and not list(vm.dir.glob("*.tar"))
+
+
+def test_a_recording_is_bounded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify frames are held compressed, and that a full recording takes no more and lets its VM be.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setattr(screen, "MAX_FRAMES", 5)
+    looks: list[int] = []
+
+    def look(_vm: object) -> Image.Image:
+        looks.append(len(looks))
+        return Image.new("RGB", (640, 400), (40 * (len(looks) % 6), 90, 140))
+
+    monkeypatch.setattr(screen, "capture_image", look)
+    recorder = screen.SessionRecorder(mock.Mock(), interval=0.01)
+    recorder._thread.join(5)
+    assert not recorder._thread.is_alive() and len(looks) < 10
+    recorder.add(Image.new("RGB", (640, 400)), caption="too late")
+    assert [frame.caption for frame in recorder.frames] == [""] * 5
+    assert all(len(frame.jpeg) < 20_000 for frame in recorder.frames)
+    monkeypatch.setattr(screen.shutil, "which", lambda _: None)
+    path, count = recorder.stop_and_save(tmp_path / "out.gif")
+    assert count == 5 and Image.open(path).n_frames == 5

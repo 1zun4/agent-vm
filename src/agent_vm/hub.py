@@ -368,16 +368,24 @@ def envelope(tag: int, payload: bytes = b"") -> bytes:
     return struct.pack(">IB", 1 + len(payload), tag) + payload
 
 
-def farewell(name: str) -> bytes:
+def ended(name: str, display: Display | None = None) -> str:
+    """Say why there is nothing to watch any more.
+
+    @agent claude-opus-5-6
+    """
+    return STOPPED.get(name) or (display.trouble if display else "") or "the VM stopped"
+
+
+def farewell(reason: str) -> bytes:
     """Return the chunk that ends an AVCC stream and says why.
 
     @agent claude-opus-5-6
     """
-    return envelope(END, json.dumps({"reason": STOPPED.get(name, "the VM stopped")}).encode())
+    return envelope(END, json.dumps({"reason": reason}).encode())
 
 
 async def frames(
-    request: Request, vm: core.Vm, wrap: Callable[[bytes], bytes], end: Callable[[], bytes]
+    request: Request, vm: core.Vm, wrap: Callable[[bytes], bytes], end: Callable[[str], bytes]
 ) -> AsyncGenerator[bytes]:
     """Yield every new frame of a VM, wrapped, and an empty one at least every 5 seconds; `end` once it stopped.
 
@@ -389,7 +397,7 @@ async def frames(
         while not display.closed:
             seen, jpeg = await display.next_frame(seen)
             yield wrap(jpeg)
-    yield end()
+    yield end(ended(vm.name, display))
 
 
 class Video(StreamingResponse):
@@ -412,12 +420,14 @@ async def avcc(request: Request) -> Response:
     try:
         vm = await asyncio.to_thread(watchable, name)
     except LookupError as error:
-        return Response(farewell(name), media_type=media_type) if name in STOPPED else PlainTextResponse(str(error), 404)
+        if name in STOPPED:
+            return Response(farewell(ended(name)), media_type=media_type)
+        return PlainTextResponse(str(error), 404)
 
     def wrap(jpeg: bytes) -> bytes:
         return envelope(SEED if jpeg else KEEP_ALIVE, jpeg)
 
-    return Video(frames(request, vm, wrap, lambda: farewell(name)), media_type=media_type)
+    return Video(frames(request, vm, wrap, farewell), media_type=media_type)
 
 
 async def mjpeg(request: Request) -> Response:
@@ -434,7 +444,7 @@ async def mjpeg(request: Request) -> Response:
         header = f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpeg)}\r\n\r\n"
         return header.encode() + jpeg + b"\r\n" if jpeg else b""
 
-    return Video(frames(request, vm, wrap, lambda: b""), media_type="multipart/x-mixed-replace; boundary=frame")
+    return Video(frames(request, vm, wrap, lambda _: b""), media_type="multipart/x-mixed-replace; boundary=frame")
 
 
 async def control(websocket: WebSocket) -> None:
@@ -462,7 +472,7 @@ async def control(websocket: WebSocket) -> None:
                 await websocket.send_bytes(bytes([SCREEN_CONFIG]) + json.dumps(screen).encode())
                 await websocket.send_bytes(bytes([INPUT_ADMITTED]))
             await asyncio.sleep(1)
-        await websocket.close(4001, STOPPED.get(name, "the VM stopped")[:120])
+        await websocket.close(4001, ended(name, display)[:120])
 
     with contextlib.suppress(WebSocketDisconnect), watching(vm) as display:
         hand = Hand(display)
