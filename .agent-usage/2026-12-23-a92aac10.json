@@ -1,0 +1,13 @@
+{
+  "date": "2026-12-23",
+  "change": "fix: machines that just went off",
+  "tool": "claude-code",
+  "models": [
+    {
+      "model": "claude-opus-5-6",
+      "provider": "anthropic",
+      "tokens": { "input": 12, "cachedInput": 4764014, "cacheWrite": 12854, "output": 6974 },
+      "usd": 1.16
+    }
+  ]
+}

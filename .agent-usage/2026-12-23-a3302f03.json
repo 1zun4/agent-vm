@@ -1,0 +1,13 @@
+{
+  "date": "2026-12-23",
+  "change": "fix: picture during long commands",
+  "tool": "claude-code",
+  "models": [
+    {
+      "model": "claude-opus-5-6",
+      "provider": "anthropic",
+      "tokens": { "input": 18, "cachedInput": 4165055, "cacheWrite": 23340, "output": 15144 },
+      "usd": 1.25
+    }
+  ]
+}

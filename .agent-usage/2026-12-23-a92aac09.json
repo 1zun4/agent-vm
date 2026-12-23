@@ -1,0 +1,13 @@
+{
+  "date": "2026-12-23",
+  "change": "docs: rules of the windows helper",
+  "tool": "claude-code",
+  "models": [
+    {
+      "model": "claude-opus-5-6",
+      "provider": "anthropic",
+      "tokens": { "input": 2, "cachedInput": 787182, "cacheWrite": 2666, "output": 790 },
+      "usd": 0.19
+    }
+  ]
+}

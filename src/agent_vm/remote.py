@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import socket
 import subprocess
 import tempfile
@@ -32,6 +33,7 @@ function Invoke-Agent($name, $a) {
         }
         'guest-exec-status' {
             $j = $procs[[int]$a.pid]
+            if (-not $j) { throw "no command $($a.pid): the connection to it was lost" }
             if (-not $j.p.HasExited) { return @{ exited = $false } }
             [void]$j.ot.Wait(2000); [void]$j.et.Wait(2000); $procs.Remove([int]$a.pid)
             return @{ exited = $true; exitcode = $j.p.ExitCode
@@ -65,6 +67,7 @@ RELAY_PATH = "agent-vm-relay.ps1"
 SSH_OPTIONS = (
     *("-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"),
     *("-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15"),
+    *("-o", "ControlMaster=auto", "-o", "ControlPersist=60"),
 )
 
 VIRTUAL_KEYS: dict[str, int] = {
@@ -73,6 +76,9 @@ VIRTUAL_KEYS: dict[str, int] = {
     "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28, "print": 0x2C, "insert": 0x2D, "delete": 0x2E,
     "meta_l": 0x5B, "semicolon": 0xBA, "equal": 0xBB, "comma": 0xBC, "minus": 0xBD, "dot": 0xBE, "slash": 0xBF,
     "grave_accent": 0xC0, "bracket_left": 0xDB, "backslash": 0xDC, "bracket_right": 0xDD, "apostrophe": 0xDE,
+    "meta_r": 0x5C, "menu": 0x5D, "num_lock": 0x90, "scroll_lock": 0x91, "shift_r": 0xA1, "ctrl_r": 0xA3, "alt_r": 0xA5,
+    "kp_multiply": 0x6A, "kp_add": 0x6B, "kp_subtract": 0x6D, "kp_decimal": 0x6E, "kp_divide": 0x6F, "kp_enter": 0x0D,
+    **{f"kp_{n}": 0x60 + n for n in range(10)},
     **{f"f{n}": 0x6F + n for n in range(1, 13)},
 }
 
@@ -84,20 +90,29 @@ def connect(target: str) -> socket.socket:
     passed on the command line. It reads the raw stdin handle because `[Console]`'s input stream stops delivering over
     Windows OpenSSH.
 
+    All processes of a user share one connection, because Windows OpenSSH 10 takes no new ones any more when a session
+    ends just while another starts (PowerShell/Win32-OpenSSH#2501). An empty command opens it, `scp` never does. It gets no
+    stdin, which is where an MCP server's requests come in. Its socket has a short name of our own, because `%C` leaves only
+    35 characters for the path of the home folder.
+
     @agent claude-opus-5-6
     """
+    shared = hashlib.sha256(f"{socket.gethostname()} {target}".encode()).hexdigest()[:16]
+    options = (*SSH_OPTIONS, "-o", f"ControlPath=~/.ssh/agent-vm-{shared}")
     with tempfile.NamedTemporaryFile("w", suffix=".ps1") as script:
         script.write(RELAY)
         script.flush()
-        copied = subprocess.run(
-            ["scp", "-q", *SSH_OPTIONS, script.name, f"{target}:{RELAY_PATH}"], check=False, capture_output=True, text=True
-        )
-    if copied.returncode != 0:
-        raise ConnectionError(f"{target}: {copied.stderr.strip() or 'copying the relay failed'}")
+        for step in (
+            ["ssh", *options, target, "cd ."],
+            ["scp", "-q", *options, script.name, f"{target}:{RELAY_PATH}"],
+        ):
+            done = subprocess.run(step, check=False, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            if done.returncode != 0:
+                raise ConnectionError(f"{target}: {done.stderr.strip() or f'{step[0]} failed'}")
     ours, theirs = socket.socketpair()
     subprocess.Popen(
         [
-            *("ssh", "-T", *SSH_OPTIONS, target),
+            *("ssh", "-T", *options, target),
             f"powershell -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File {RELAY_PATH}",
         ],
         stdin=theirs,
@@ -121,7 +136,7 @@ def virtual_key(qcode: str) -> int:
 
 
 def guest_events(qmp_events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Translate the events of QMP's `input-send-event` for the guest helper.
+    """Translate the events of QMP's `input-send-event` for the guest helper. Windows has none for the end of a wheel notch.
 
     @agent claude-opus-5-6
     """
@@ -130,8 +145,10 @@ def guest_events(qmp_events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if axes:
         events.append({"x": axes["x"], "y": axes["y"]})
     for kind, data in ((e["type"], e["data"]) for e in qmp_events):
-        if kind == "btn":
+        if kind == "btn" and (data["down"] or not data["button"].startswith("wheel")):
             events.append({"button": data["button"], "down": data["down"]})
         elif kind == "key":
             events.append({"key": virtual_key(data["key"]["data"]), "down": data["down"]})
+        elif kind == "letter":
+            events.append({"letter": data})
     return events

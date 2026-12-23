@@ -158,6 +158,7 @@ if exist C:\OEM\mesa\systemwidedeploy.cmd (
 
 
 GUEST_BYTES = 64 << 20
+QUIET: dict[str, Any] = dict.fromkeys(("stdin", "stdout", "stderr"), subprocess.DEVNULL)
 
 
 def home_dir() -> Path:
@@ -256,12 +257,16 @@ def run_runtime(*args: str, check: bool = False, **kwargs: Any) -> subprocess.Co
         raise RuntimeError(f"{Path(runtime_bin()).name} does not answer") from None
 
 
-def systemctl(*args: str) -> subprocess.CompletedProcess[str]:
-    """Run `systemctl --user`.
+def systemctl(*args: str, user: bool = True) -> subprocess.CompletedProcess[str]:
+    """Run `systemctl`, for the user's own units unless `user` is false. A host without systemd runs none.
 
     @agent claude-opus-5-6
     """
-    return subprocess.run(["systemctl", "--user", *args], check=False, capture_output=True, text=True)
+    scope = ["--user"] if user else []
+    try:
+        return subprocess.run(["systemctl", *scope, *args], check=False, capture_output=True, text=True)
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(args, 1, "", "this host has no systemd")
 
 
 def die(message: str) -> None:
@@ -418,12 +423,16 @@ class Vm:
         self.dir = runs_dir() / path_segment(name)
         self.container = f"vm-{name}"
         self.state: dict[str, Any] = {}
-        with contextlib.suppress(FileNotFoundError):
-            self.state = json.loads((self.dir / "state.json").read_text())
+        try:
+            self.state = dict(json.loads((self.dir / "state.json").read_text()))
+        except FileNotFoundError:
+            pass
+        except (ValueError, TypeError) as error:
+            raise ValueError(f"{self.dir / 'state.json'}: {error}") from None
 
     @property
     def os(self) -> str:
-        return str(self.state["os"])
+        return str(self.state.get("os", "windows") if self.external else self.state["os"])
 
     @property
     def unit(self) -> str | None:
@@ -445,6 +454,24 @@ class Vm:
     @property
     def user(self) -> str:
         return str(self.state.get("user", "ci"))
+
+    @property
+    def label(self) -> str:
+        return str(self.state.get("label", self.name))
+
+    def stopping(self) -> bool:
+        """Whether the machine's unit is shutting it down right now."""
+        return bool(self.unit) and systemctl("is-active", str(self.unit)).stdout.strip() == "deactivating"
+
+    def occupied(self) -> str | None:
+        """What the machine is in use for while another system service runs it, so it cannot start here.
+
+        `state["occupied"]` maps those services to a text, for a mode that hands it the whole GPU for example.
+        """
+        for unit, use in self.state.get("occupied", {}).items():
+            if systemctl("is-active", unit, user=False).returncode == 0:
+                return str(use)
+        return None
 
     @property
     def shared_dir(self) -> Path:
@@ -765,6 +792,8 @@ class Channel:
     @agent claude-opus-5-6
     """
 
+    piece = 1 << 20
+
     def __init__(self, path: Path | socket.socket, timeout: float = 30):
         self.sock = connect_unix(path, timeout) if isinstance(path, Path) else path
         self.buf = b""
@@ -807,6 +836,9 @@ class Channel:
         if lock is not None:
             lock.close()
 
+    def share(self) -> None:
+        """Let others have their turn between two calls of a long copy, where that takes no new connection."""
+
     def __enter__(self) -> Self:
         return self
 
@@ -820,32 +852,68 @@ REMOTE_CHANNELS: dict[str, SshChannel] = {}
 class SshChannel(Channel):
     """Guest agent channel over SSH that stays open between uses and reconnects after a failure.
 
+    It copies files in small pieces, because the network can be slow and others wait for each one.
+
     @agent claude-opus-5-6
     """
+
+    piece = 1 << 18
 
     def __init__(self, vm: Vm):
         super().__init__(remote.connect(str(vm.ssh)))
         self.name = vm.name
+        self.path = vm.dir / "ctl" / "qga.lock"
         self.sock.settimeout(20)
-        self.read()
+        try:
+            self.read()
+        except ValueError:
+            raise ConnectionError(f"{vm.ssh}: its shell prints something of its own when it starts") from None
 
-    def __exit__(self, kind: type[BaseException] | None, *_: object) -> None:
-        if kind is not None and not issubclass(kind, RuntimeError):
-            REMOTE_CHANNELS.pop(self.name, None)
+    def call(self, command: str, **arguments: Any) -> Any:
+        """Close the channel when an answer stays out, or whoever calls next would take it for its own.
+
+        Nothing else closes it, because the commands of every other user run in it.
+        """
+        if self.sock.fileno() < 0:
+            raise ConnectionError(f"the connection to {self.name} was lost")
+        try:
+            return super().call(command, **arguments)
+        except RuntimeError:
+            raise
+        except BaseException:
             self.sock.close()
+            raise
+
+    def __exit__(self, *_: object) -> None:
         self.release()
 
+    def share(self) -> None:
+        self.release()
+        time.sleep(0.01)
+        self.lock = take_lock(self.path, math.inf)
 
-def ssh_agent(vm: Vm, timeout: float) -> SshChannel:
+    def lost(self) -> bool:
+        """Whether it was closed or its SSH process ended, after a network failure or a restart of the machine."""
+        try:
+            self.sock.setblocking(False)
+            return not self.sock.recv(1, socket.MSG_PEEK)
+        except BlockingIOError:
+            return False
+        except OSError:
+            return True
+
+
+def ssh_agent(vm: Vm, timeout: float, patience: float) -> SshChannel:
     """Return the exclusively locked guest agent channel of a machine reached over SSH.
 
     @agent claude-opus-5-6
     """
     (vm.dir / "ctl").mkdir(parents=True, exist_ok=True)
-    lock = (vm.dir / "ctl" / "qga.lock").open("w")
-    fcntl.flock(lock, fcntl.LOCK_EX)
+    lock = take_lock(vm.dir / "ctl" / "qga.lock", patience)
     try:
-        ch = REMOTE_CHANNELS.get(vm.name) or REMOTE_CHANNELS.setdefault(vm.name, SshChannel(vm))
+        ch = REMOTE_CHANNELS.get(vm.name)
+        if ch is None or ch.lost():
+            ch = REMOTE_CHANNELS[vm.name] = SshChannel(vm)
     except Exception:
         lock.close()
         raise
@@ -881,7 +949,7 @@ def qga(vm: Vm, timeout: float = 30, patience: float = math.inf) -> Channel:
     @agent claude-opus-5-6
     """
     if vm.ssh:
-        return ssh_agent(vm, timeout)
+        return ssh_agent(vm, timeout, patience)
     lock = take_lock(vm.dir / "ctl" / "qga.lock", patience)
     try:
         ch = Channel(vm.socket("qga"), timeout=timeout)
@@ -949,7 +1017,8 @@ def ssh_output(vm: Vm, command: str, timeout: float | None) -> tuple[int, bytes]
 
     @agent claude-opus-5-6
     """
-    with subprocess.Popen([*ssh_cmd(vm), command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as ssh:
+    streams = {**QUIET, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
+    with subprocess.Popen([*ssh_cmd(vm), command], **streams) as ssh:
         try:
             head = ["head", "-c", str(GUEST_BYTES)]
             output = subprocess.run(head, stdin=ssh.stdout, check=False, capture_output=True, timeout=timeout).stdout
@@ -977,8 +1046,7 @@ def guest_ready(vm: Vm) -> bool:
     if vm.os == "macos":
         probe = [*ssh_cmd(vm), "true"]
         try:
-            done = subprocess.run(probe, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-            return done.returncode == 0
+            return subprocess.run(probe, check=False, timeout=15, **QUIET).returncode == 0
         except subprocess.TimeoutExpired:
             return False
     try:
@@ -1124,6 +1192,8 @@ def guest_exec(
 ) -> int | tuple[int, str]:
     """Execute a command in the guest via SSH (macOS) or QGA (Windows/Linux).
 
+    While it runs, the guest agent stays free for others: a permanent machine's picture and input come through it too.
+
     @agent gemini-4-neon
     @agent claude-opus-5-6
     """
@@ -1135,29 +1205,30 @@ def guest_exec(
                 if capture:
                     code, output = ssh_output(vm, command, timeout)
                     return code, output.decode("utf-8", "replace")
-                shown = None if stream else subprocess.DEVNULL
                 ssh = [*ssh_cmd(vm), command]
-                return subprocess.run(ssh, check=False, stdout=shown, stderr=shown, timeout=timeout).returncode
+                return subprocess.run(ssh, check=False, timeout=timeout, **({} if stream else QUIET)).returncode
         except subprocess.TimeoutExpired:
             print(f"agent-vm: timed out after {timeout} s", file=sys.stderr)
             return (124, "") if capture else 124
 
     path, args = guest_command(vm, command, detach=detach, user=user, cwd=cwd)
-    with qga(vm) as ch:
-        pid = ch.call("guest-exec", path=path, arg=args, **{"capture-output": True})["pid"]
-        deadline = time.time() + timeout if timeout else None
-        while True:
+    with vm.in_use():
+        with qga(vm) as ch:
+            pid = ch.call("guest-exec", path=path, arg=args, **{"capture-output": True})["pid"]
             status = ch.call("guest-exec-status", pid=pid)
-            if status.get("exited"):
-                break
-            if deadline and time.time() > deadline:
+        deadline = time.time() + timeout if timeout else math.inf
+        while not status.get("exited") and time.time() < deadline:
+            time.sleep(0.25)
+            with qga(vm) as ch:
+                status = ch.call("guest-exec-status", pid=pid)
+        if not status.get("exited"):
+            with qga(vm) as ch:
                 if vm.os == "windows":
                     ch.call("guest-exec", path="taskkill.exe", arg=["/PID", str(pid), "/T", "/F"])
                 else:
                     ch.call("guest-exec", path="/bin/sh", arg=["-c", f"pkill -9 -P {pid}; kill -9 {pid}"])
-                print(f"agent-vm: timed out after {timeout} s; killed the command", file=sys.stderr)
-                return (124, f"timed out after {timeout} s") if capture else 124
-            time.sleep(0.25)
+            print(f"agent-vm: timed out after {timeout} s; killed the command", file=sys.stderr)
+            return (124, f"timed out after {timeout} s") if capture else 124
 
     out = base64.b64decode(status.get("out-data", ""))
     err = base64.b64decode(status.get("err-data", ""))
@@ -1180,6 +1251,8 @@ def desktop_exec(
 ) -> int | tuple[int, str]:
     """Run a command as user `ci` inside the logged-in graphical desktop session.
 
+    In Windows, what detached and failed ones left behind goes away after a day.
+
     @agent gemini-4-neon
     @agent claude-opus-5-6
     """
@@ -1199,7 +1272,12 @@ def desktop_exec(
 
     job = f"vm-{time.time_ns()}"
     folder = f"C:\\ProgramData\\vm-desktop\\{job}"
-    guest_exec(vm, f"New-Item -ItemType Directory -Force '{folder}' | Out-Null", stream=False)
+    prepare = (
+        f"New-Item -ItemType Directory -Force '{folder}' | Out-Null; "
+        f"Get-ChildItem '{folder}\\..' | Where-Object LastWriteTime -lt (Get-Date).AddDays(-1) | "
+        f"Remove-Item -Recurse -Force -ErrorAction SilentlyContinue"
+    )
+    guest_exec(vm, prepare, stream=False)
     start_dir = f"Set-Location -LiteralPath '{cwd}'" if cwd else "Set-Location $env:USERPROFILE"
     command_file = (
         f"{start_dir}\r\n{command}\r\n"
@@ -1299,8 +1377,9 @@ def copy_in(vm: Vm, src: str, dest: str) -> None:
         handle = ch.call("guest-file-open", path=dest, mode="wb")
         try:
             with open(src_path, "rb") as f:
-                while chunk := f.read(1 << 20):
+                while chunk := f.read(ch.piece):
                     ch.call("guest-file-write", handle=handle, **{"buf-b64": base64.b64encode(chunk).decode()})
+                    ch.share()
         finally:
             ch.call("guest-file-close", handle=handle)
 
@@ -1320,10 +1399,11 @@ def copy_out(vm: Vm, src: str, dest: str) -> None:
         try:
             with open(dest_path, "wb") as f:
                 while True:
-                    part = ch.call("guest-file-read", handle=handle, count=1 << 20)
+                    part = ch.call("guest-file-read", handle=handle, count=ch.piece)
                     f.write(base64.b64decode(part.get("buf-b64", "")))
                     if part.get("eof"):
                         break
+                    ch.share()
         finally:
             ch.call("guest-file-close", handle=handle)
 
@@ -1405,10 +1485,14 @@ def up_vm(
     @agent claude-opus-5-6
     """
     vm = Vm(name)
-    if vm.running():
-        die(f"{name} is already running; inspect with `agent-vm view {name}`")
     if vm.ssh:
-        die(f"{name} does not answer at {vm.ssh}; start it on its own host")
+        try:
+            with qga(vm) as ch:
+                ch.call("guest-ping")
+        except (OSError, RuntimeError, ValueError) as error:
+            die(f"{name} does not answer; if it is off, start it on its own host. {error}")
+    if vm.ssh or vm.running():
+        die(f"{name} is already running; inspect with `agent-vm view {name}`")
     if vm.unit:
         if fresh or from_snapshot:
             die(f"{name} is run by {vm.unit} and keeps its own disk")
@@ -1488,7 +1572,7 @@ def power_off(vm: Vm, hurry: Callable[[], bool] = lambda: False) -> None:
     if agent is None and not hurry():
         ask = [*ssh_cmd(vm), OS_SPECS[vm.os]["off"]]
         with contextlib.suppress(subprocess.TimeoutExpired):
-            subprocess.run(ask, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            subprocess.run(ask, check=False, timeout=15, **QUIET)
         run_runtime("kill", "--signal", "TERM", vm.container, capture_output=True)
     try:
         deadline = time.monotonic() + 120
@@ -1628,6 +1712,7 @@ def list_state() -> str:
     """Format a summary of golden images, snapshots, and VMs.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     lines: list[str] = []
     for golden in sorted(golden_dir().glob("*/golden.json")):
@@ -1639,6 +1724,8 @@ def list_state() -> str:
         lines.append(f"snapshot {meta['tag']:12} {meta['os']:8} created {meta['created']} (from {meta.get('source', '?')})")
     for state in sorted(runs_dir().glob("*/state.json")):
         vm = Vm(state.parent.name)
+        if not vm.state:
+            continue
         status = "running" if vm.running() else "stopped"
         kept = "  kept" if vm.state.get("keep") else ""
         lines.append(f"vm       {vm.name:12} {vm.os:8} {status}{kept}")

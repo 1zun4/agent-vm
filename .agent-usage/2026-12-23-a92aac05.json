@@ -1,0 +1,13 @@
+{
+  "date": "2026-12-23",
+  "change": "fix: lost pictures and slow symbols",
+  "tool": "claude-code",
+  "models": [
+    {
+      "model": "claude-opus-5-6",
+      "provider": "anthropic",
+      "tokens": { "input": 38, "cachedInput": 13386447, "cacheWrite": 50118, "output": 30151 },
+      "usd": 3.53
+    }
+  ]
+}

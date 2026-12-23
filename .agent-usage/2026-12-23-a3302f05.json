@@ -1,0 +1,13 @@
+{
+  "date": "2026-12-23",
+  "change": "fix: hub threads for unreachable machines",
+  "tool": "claude-code",
+  "models": [
+    {
+      "model": "claude-opus-5-6",
+      "provider": "anthropic",
+      "tokens": { "input": 22, "cachedInput": 5584018, "cacheWrite": 47452, "output": 14686 },
+      "usd": 1.65
+    }
+  ]
+}

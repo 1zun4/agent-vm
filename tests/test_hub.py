@@ -15,7 +15,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -26,9 +26,10 @@ from PIL import Image
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.sync.client import ClientConnection, connect
 
-from agent_vm import core, hub
+from agent_vm import core, display, hub
 from agent_vm.display import DISPLAYS, LED_STATE
 from agent_vm.limits import GIB
+from agent_vm.remote import virtual_key
 from agent_vm.screen import vnc_capture_image
 
 TOKEN = "t" * 40
@@ -228,7 +229,7 @@ def live(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Hub]:
     """
     golden = tmp_path / "golden" / "linux"
     golden.mkdir(parents=True)
-    (golden / "golden.json").write_text(json.dumps({"os": "linux", "ram": "3G", "cpus": "2", "disk": "40G"}))
+    (golden / "golden.json").write_text(json.dumps({"os": "linux", "ram": "3G", "cpus": "2", "disk": "40G", "built": "today"}))
     runtime, screen, exists = Runtime(), Screen(), Path.exists
     monkeypatch.setattr(Path, "exists", lambda path, **options: str(path) == "/dev/kvm" or exists(path, **options))
     monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
@@ -240,7 +241,8 @@ def live(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Hub]:
     monkeypatch.setattr(core, "wait_ready", lambda vm, minutes: None)
     monkeypatch.setattr(core, "host_memory", lambda: (30 * GIB, 32 * GIB))
     monkeypatch.setattr(hub, "capture_image", lambda vm: Image.new("RGB", (320, 200), "teal"))
-    monkeypatch.setattr(hub, "STOPPED", {})
+    for memory in ("STOPPED", "LOOKS", "ANSWERED"):
+        monkeypatch.setattr(hub, memory, {})
     running = Hub(tmp_path, runtime, screen)
     running.guard.since = 0
     yield running
@@ -440,6 +442,21 @@ def test_memory_that_shrinks_fast_counts_as_gone(monkeypatch: pytest.MonkeyPatch
         monkeypatch.setattr(core, "host_memory", lambda available=available: (int(available * GIB), 32 * GIB))
         live.guard.look()
         assert len(live.runtime.running) == running
+
+
+def test_a_slow_runtime_does_not_switch_the_memory_check_off(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify the check waits longer for an answer than a list does, because a host without memory is slow.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    monkeypatch.setattr(core, "run_runtime", lambda *args, **how: time.sleep(0.1) or live.runtime(*args, **how))
+    monkeypatch.setattr(core, "host_memory", lambda: (GIB // 2, 32 * GIB))
+    monkeypatch.setattr(hub, "LOOK_SECONDS", 0.02)
+    with pytest.raises(HTTPError):
+        live.booted()
+    live.guard.look()
+    assert not live.runtime.running
 
 
 def test_a_vm_that_does_not_stop_lets_the_others_go_first(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
@@ -724,6 +741,7 @@ def test_a_folder_that_lost_its_state_is_left_alone(live: Hub) -> None:
         assert (own / "disk.raw").read_text() == "mine"
     with pytest.raises(SystemExit, match="desk has files but no state.json"):
         core.down_vm("desk")
+    assert "desk" not in core.list_state() and "linux-1" in core.list_state()
 
 
 def test_a_silent_runtime_is_no_reason_to_delete_a_vm(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
@@ -907,3 +925,362 @@ def test_a_container_that_does_not_stop_keeps_its_disk(monkeypatch: pytest.Monke
     assert live.shut_down("linux-1") == {"ok": True}
     assert ("rm", "-f", "vm-linux-1") in live.runtime.calls
     assert live.booted() == []
+
+
+class Computer:
+    """Somebody's own Windows machine: a stand-in for its systemd units, its picture from inside and its input channel.
+
+    @agent claude-opus-5-6
+    """
+
+    def __init__(self) -> None:
+        self.units = {"studio.service": "inactive", "studio-gpu.service": "inactive"}
+        self.colour = "navy"
+        self.events: list[dict[str, Any]] = []
+        self.rows: list[list[str]] = []
+        self.asked = 0
+        self.free = threading.Event()
+        self.free.set()
+        self.stop_allowed = threading.Event()
+        folder = core.runs_dir() / "studio"
+        folder.mkdir(parents=True)
+        state = {"os": "windows", "unit": "studio.service", "user": "Sam", "keep": True, "ram": "3G"}
+        about = {"label": "Sam's Windows", "note": "Mute it first.", "occupied": {"studio-gpu.service": "it has the whole GPU"}}
+        (folder / "state.json").write_text(json.dumps({**state, **about}))
+
+    def systemctl(self, action: str, unit: str, user: bool = True) -> subprocess.CompletedProcess[str]:
+        assert user or unit == "studio-gpu.service"
+        if action == "start":
+            self.units[unit] = "active"
+        elif action == "stop":
+            self.units[unit] = "deactivating"
+            self.stop_allowed.wait(5)
+            self.units[unit] = "inactive"
+        state = self.units[unit]
+        return subprocess.CompletedProcess([], 0 if state == "active" else 3, f"{state}\n", "")
+
+    def picture(self, vm: core.Vm, jpeg: bool = False) -> bytes:
+        assert jpeg and vm.name == "studio"
+        out = io.BytesIO()
+        Image.new("RGB", (640, 360), self.colour).save(out, "JPEG")
+        return out.getvalue()
+
+    def paste(self, vm: core.Vm, text: str) -> None:
+        if text == "refused":
+            core.die("pasting failed: the clipboard is busy")
+        self.events.append({"type": "paste", "data": text})
+
+    @contextlib.contextmanager
+    def helper(self, vm: core.Vm) -> Iterator[Any]:
+        """Take what goes to Windows in one request."""
+        row: list[dict[str, Any]] = []
+        yield mock.Mock(call=lambda command, events: row.extend(events))
+        self.rows.append([e["data"]["key"]["data"] if e["type"] == "key" else e["data"] for e in row])
+        self.events += row
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        pass
+
+    def call(self, command: str, events: list[dict[str, Any]]) -> None:
+        assert command == "input-send-event"
+        self.asked += 1
+        self.free.wait(5)
+        self.events += events
+
+
+@pytest.fixture
+def computer(monkeypatch: pytest.MonkeyPatch, live: Hub) -> Computer:
+    """A permanent machine next to the hub's images.
+
+    @agent claude-opus-5-6
+    """
+    machine = Computer()
+    monkeypatch.setattr(core, "systemctl", machine.systemctl)
+    monkeypatch.setattr(core, "unit_memory", lambda unit: GIB)
+    monkeypatch.setattr(display, "capture_desktop", machine.picture)
+    monkeypatch.setattr(display, "controls", lambda vm: machine)
+    monkeypatch.setattr(display, "paste_text", machine.paste)
+    monkeypatch.setattr(display, "GuestInput", machine.helper)
+    return machine
+
+
+def listed(live: Hub) -> dict[str, Any]:
+    """Return the permanent machine as T3 Code sees it.
+
+    @agent claude-opus-5-6
+    """
+    return next(d for d in live.json("/api/devices")["simulators"] if d["id"] == "studio")
+
+
+def test_a_permanent_machine_is_shown_as_somebodys_own(live: Hub, computer: Computer) -> None:
+    """Verify its label and note reach the panel and the agents, who are told that they may not turn it off.
+
+    @agent claude-opus-5-6
+    """
+    shown = listed(live)
+    assert (shown["name"], shown["version"], shown["booted"]) == ("Sam's Windows", "Permanent", False)
+    tool = shown["agentTool"]
+    assert tool["mayShutDown"] is False
+    assert "Mute it first." in tool["guide"] and "as user Sam" in tool["guide"] and "only detaches" in tool["guide"]
+    assert "shutdown: true" not in tool["guide"]
+
+
+def test_a_permanent_machine_is_watched_and_driven_from_inside(live: Hub, computer: Computer) -> None:
+    """Verify its picture, mouse, keys and any pasted text go through the machine itself, in their order.
+
+    @agent claude-opus-5-6
+    """
+    assert live.boot("studio") == {"ok": True, "id": "studio"}
+    assert live.booted() == ["studio"]
+    with live.video("studio") as video, live.control("studio") as viewer:
+        tag, jpeg = chunk(video)
+        assert tag == hub.SEED and Image.open(io.BytesIO(jpeg)).size == (640, 360)
+        computer.colour = "red"
+        while chunk(video)[0] != hub.SEED:
+            pass
+        screen = json.loads(viewer.recv()[1:])
+        assert screen == {"width": 640, "height": 360, "orientation": "landscape_left"}
+        viewer.recv()
+        viewer.send(message(hub.TOUCH, type="begin", x=0.5, y=1))
+        viewer.send(message(hub.TOUCH, type="end", x=0.5, y=1))
+        viewer.send(message(hub.KEY, type="down", usage=0x04))
+        viewer.send(message(hub.KEY, type="up", usage=0x04))
+        viewer.send(message(hub.PASTE, requestId=7, text="Grüße, z!"))
+        viewer.send(message(hub.PASTE, requestId=8, text="refused"))
+        viewer.send(message(hub.KEY, type="down", usage=0x05))
+        viewer.send(message(hub.KEY, type="up", usage=0x05))
+        assert json.loads(viewer.recv()[1:]) == {"requestId": 7, "ok": True}
+        assert json.loads(viewer.recv()[1:]) == {"requestId": 8, "ok": False}
+        viewer.send(message(hub.PASTE, requestId=9, text="ä"))
+        assert json.loads(viewer.recv()[1:]) == {"requestId": 9, "ok": True}
+        wait_until(lambda: computer.events[-1] == {"type": "letter", "data": "ä"})
+        viewer.send(message(hub.PASTE, requestId=10, text="😀"))
+        assert json.loads(viewer.recv()[1:]) == {"requestId": 10, "ok": True}
+        assert computer.events.pop() == {"type": "paste", "data": "😀"}
+    assert {"type": "abs", "data": {"axis": "y", "value": 32767}} in computer.events
+    pressed = [e["data"] for e in computer.events if e["type"] == "btn"]
+    assert pressed == [{"button": "left", "down": True}, {"button": "left", "down": False}]
+    typed = [(e["data"]["key"]["data"], e["data"]["down"]) if e["type"] == "key" else e["data"] for e in computer.events[-6:]]
+    assert typed == [("a", True), ("a", False), "Grüße, z!", ("b", True), ("b", False), "ä"]
+
+
+def test_a_viewer_who_leaves_a_busy_machine_holds_no_key_down(live: Hub, computer: Computer) -> None:
+    """Verify what a viewer sent while the machine was slow still arrives once it left, without repeated moves.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("studio")
+    with live.control("studio") as viewer:
+        viewer.recv()
+        viewer.recv()
+        computer.free.clear()
+        viewer.send(message(hub.KEY, type="down", usage=0xE1))
+        wait_until(lambda: computer.asked == 1)
+        viewer.send(message(hub.SCROLL, x=0.5, y=0.5, dx=0, dy=0.3))
+        wait_until(lambda: DISPLAYS["studio"].inputs.qsize() == 8)
+    wait_until(lambda: "studio" not in DISPLAYS)
+    computer.free.set()
+    wait_until(lambda: len(computer.events) == 8)
+    seen = [(e["data"].get("button") or e["data"].get("axis") or "shift", e["data"].get("down")) for e in computer.events]
+    notch = [("wheel-down", True), ("wheel-down", False)]
+    assert seen == [("shift", True), ("x", None), ("y", None), *notch, *notch, ("shift", False)]
+
+
+def test_symbols_typed_fast_reach_windows_together(live: Hub, computer: Computer) -> None:
+    """Verify the keys around them share one request, except those QEMU has to press or release itself.
+
+    T3 Code lets go of the Shift key around every symbol it sends as text.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("studio")
+    shift, b = 0xE1, 0x05
+    keys = [("up", shift), "!", ("down", shift), ("up", shift), "?", ("down", b), ("up", b), ("down", shift), "ä", ("up", shift)]
+    with live.control("studio") as viewer:
+        viewer.recv()
+        viewer.recv()
+        computer.free.clear()
+        viewer.send(message(hub.KEY, type="down", usage=shift))
+        wait_until(lambda: computer.asked == 1)
+        for key in keys:
+            text = isinstance(key, str)
+            viewer.send(message(hub.PASTE, requestId=1, text=key) if text else message(hub.KEY, type=key[0], usage=key[1]))
+        wait_until(lambda: DISPLAYS["studio"].inputs.qsize() == len(keys))
+        computer.free.set()
+        wait_until(lambda: len(computer.events) == 1 + len(keys))
+    assert computer.rows == [["!", "shift", "shift", "?", "b", "b", "shift", "ä", "shift"]]
+    typed = [e["data"] if e["type"] == "letter" else (e["data"]["key"]["data"], e["data"]["down"]) for e in computer.events]
+    assert typed[:4] == [("shift", True), ("shift", False), "!", ("shift", True)]
+
+    screen = display.GuestDisplay.__new__(display.GuestDisplay)
+    screen.held = {"ctrl"}
+    down, up = ([{"type": "key", "data": {"key": {"data": "b"}, "down": pressed}}] for pressed in (True, False))
+    letter, release = [{"type": "letter", "data": "?"}], [{"type": "key", "data": {"key": {"data": "ctrl"}, "down": False}}]
+    assert screen.along([letter, down, up, down]) == 3
+    assert screen.along([letter, letter, release, letter]) == 2
+
+
+def test_every_key_reaches_a_machine_on_another_host() -> None:
+    """Verify each key T3 Code can send has a Windows key code.
+
+    @agent claude-opus-5-6
+    """
+    for code in display.QCODES.values():
+        assert virtual_key(code)
+
+
+def test_a_picture_that_stays_away_ends_the_stream_with_the_reason(
+    monkeypatch: pytest.MonkeyPatch, live: Hub, computer: Computer
+) -> None:
+    """Verify a picture that fails for a moment only stands still, and that a key is released although the picture ended first.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("studio")
+    failed: list[bool] = []
+    locked = threading.Event()
+
+    def picture(vm: core.Vm, jpeg: bool = False) -> bytes:
+        if locked.is_set():
+            failed.append(True)
+            core.die("capturing the desktop failed: " + "ungültig " * 12)
+        return computer.picture(vm, jpeg)
+
+    monkeypatch.setattr(display, "capture_desktop", picture)
+    with live.video("studio") as video, live.control("studio") as viewer:
+        assert chunk(video)[0] == hub.SEED
+        viewer.recv()
+        viewer.recv()
+        viewer.send(message(hub.KEY, type="down", usage=0xE1))
+        wait_until(lambda: len(computer.events) == 1)
+        locked.set()
+        wait_until(lambda: failed)
+        computer.colour = "red"
+        locked.clear()
+        while chunk(video)[0] != hub.SEED:
+            pass
+        monkeypatch.setattr(display, "PATIENCE", 0)
+        locked.set()
+        while (last := chunk(video))[0] != hub.END:
+            pass
+        reason = json.loads(last[1])["reason"]
+        assert reason.startswith("Sam's Windows gives no picture: capturing the desktop failed: ungültig")
+        with pytest.raises(ConnectionClosed) as closed:
+            viewer.recv()
+        assert closed.value.rcvd.code == 4001 and len(closed.value.rcvd.reason) > 100
+        assert reason.startswith(closed.value.rcvd.reason)
+    wait_until(lambda: len(computer.events) == 2)
+    assert [e["data"]["down"] for e in computer.events] == [True, False]
+
+
+def test_a_permanent_machine_comes_back_after_a_slow_shutdown(live: Hub, computer: Computer) -> None:
+    """Verify it cannot start while it shuts down, and is shown again when somebody starts it elsewhere.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("studio")
+    stopping = threading.Thread(target=live.shut_down, args=("studio",))
+    stopping.start()
+    wait_until(lambda: listed(live)["version"] == "Permanent, shutting down")
+    assert not listed(live)["booted"] and "still shutting down" in live.boot("studio")["error"]
+    computer.stop_allowed.set()
+    stopping.join()
+    assert listed(live)["version"] == "Permanent"
+    computer.units["studio.service"] = "active"
+    assert listed(live)["booted"] and live.boot("studio") == {"ok": True, "id": "studio"}
+
+
+def test_a_permanent_machine_is_not_started_twice_or_without_memory(
+    monkeypatch: pytest.MonkeyPatch, live: Hub, computer: Computer
+) -> None:
+    """Verify another service that runs the same disk, and a host without room for it, both refuse the start.
+
+    @agent claude-opus-5-6
+    """
+    computer.units["studio-gpu.service"] = "active"
+    assert listed(live)["version"] == "Permanent, it has the whole GPU"
+    assert live.boot("studio") == {"ok": False, "error": "Sam's Windows cannot start: it has the whole GPU"}
+    computer.units["studio-gpu.service"] = "inactive"
+    monkeypatch.setattr(core, "host_memory", lambda: (4 * GIB, 16 * GIB))
+    assert "not enough free memory" in live.boot("studio")["error"]
+    assert computer.units["studio.service"] == "inactive"
+
+
+def test_memory_a_permanent_machine_has_yet_to_take_is_not_given_away(
+    monkeypatch: pytest.MonkeyPatch, live: Hub, computer: Computer
+) -> None:
+    """Verify a VM that starts next to it leaves it what it was promised.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("studio")
+    monkeypatch.setattr(core, "host_memory", lambda: (8 * GIB, 16 * GIB))
+    assert live.boot("new-linux")["error"].endswith("only 8.0 GiB is free, 4.0 GiB of it promised to running VMs")
+
+
+def test_the_hub_never_stops_a_permanent_machine_by_itself(
+    monkeypatch: pytest.MonkeyPatch, live: Hub, computer: Computer
+) -> None:
+    """Verify neither its age nor a host without memory touches somebody's own computer.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("studio")
+    live.age("studio", 24 * 60)
+    monkeypatch.setattr(core, "host_memory", lambda: (0, 16 * GIB))
+    live.guard.look(everything=True)
+    assert live.booted() == ["studio"]
+
+
+def test_a_machine_that_gives_no_answer_does_not_hold_up_the_list(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify a computer on another host that is off or hangs counts as off, while the other VMs are shown.
+
+    One that answered a moment ago is only busy, and no list asks it again before it has.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    folder = live.home / "runs" / "far"
+    folder.mkdir()
+    (folder / "state.json").write_text(json.dumps({"os": "windows", "ssh": "Sam@far", "user": "Sam"}))
+    looks: list[str] = []
+    answers = threading.Event()
+    off = False
+    monkeypatch.setattr(core, "guest_ready", lambda vm: looks.append(vm.name) or answers.wait(9) and not off)
+    monkeypatch.setattr(hub, "LOOK_SECONDS", 0.3)
+    assert live.booted() == ["linux-1"]
+    assert live.booted() == ["linux-1"] and looks == ["far"]
+    answers.set()
+    wait_until(lambda: live.booted() == ["far", "linux-1"])
+    answers.clear()
+    assert live.booted() == ["far", "linux-1"]
+    monkeypatch.setitem(hub.ANSWERED, "far", time.monotonic() - 61)
+    assert live.booted() == ["linux-1"]
+    answers.set()
+    wait_until(lambda: live.booted() == ["far", "linux-1"])
+    off = True
+    assert live.booted() == ["linux-1"]
+    answers.clear()
+    assert live.booted() == ["linux-1"]
+    answers.set()
+
+
+@pytest.mark.parametrize(
+    ("state", "mistake"),
+    [({"os": "win11"}, "KeyError('win11')"), ({"occupied": ["gpu.service"]}, "AttributeError")],
+)
+def test_a_mistake_in_a_state_written_by_hand_hides_no_other_vm(live: Hub, state: dict[str, Any], mistake: str) -> None:
+    """Verify the machine is listed as off with what is wrong, next to the VMs that run.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    folder = live.home / "runs" / "desk"
+    folder.mkdir()
+    (folder / "state.json").write_text(json.dumps({**state, "unit": "desk.service", "label": "Desk"}))
+    shown = {device["id"]: device for device in live.json("/api/devices")["simulators"]}
+    assert shown["linux-1"]["booted"]
+    assert shown["desk"]["name"] == "Desk" and not shown["desk"]["booted"] and mistake in shown["desk"]["version"]

@@ -1,0 +1,13 @@
+{
+  "date": "2026-12-23",
+  "change": "fix: screenshots left in guests",
+  "tool": "claude-code",
+  "models": [
+    {
+      "model": "claude-opus-5-6",
+      "provider": "anthropic",
+      "tokens": { "input": 56, "cachedInput": 15246719, "cacheWrite": 68554, "output": 40696 },
+      "usd": 4.21
+    }
+  ]
+}

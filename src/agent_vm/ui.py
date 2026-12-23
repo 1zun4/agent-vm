@@ -56,7 +56,10 @@ INTERACTIVE_ROLES: frozenset[str] = frozenset(
     }
 )
 
-WINDOWS_UI_HELPER = r"""Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
+WINDOWS_UI_HELPER = r"""$mutex = New-Object Threading.Mutex $false, "Global\$(Split-Path -Leaf $dir)"
+try { $alone = $mutex.WaitOne(5000) } catch [Threading.AbandonedMutexException] { $alone = $true }
+if (-not $alone) { exit }
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -64,11 +67,19 @@ public static class Win32Focus {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsHungAppWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     public static long GetForeground() { return GetForegroundWindow().ToInt64(); }
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, int x, int y, int data, UIntPtr extra);
     [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
+    [DllImport("user32.dll")] static extern uint MapVirtualKeyEx(uint code, uint type, IntPtr layout);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr process);
+    [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint thread);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern short VkKeyScanEx(char letter, IntPtr layout);
+    [DllImport("user32.dll")] static extern uint SendInput(uint count, Typed[] inputs, int size);
+    [StructLayout(LayoutKind.Explicit, Size = 40)]
+    struct Typed { [FieldOffset(0)] public uint type; [FieldOffset(10)] public ushort letter; [FieldOffset(12)] public uint flags; }
     public static void Move(int x, int y) { mouse_event(0x8001, x * 2 + 1, y * 2 + 1, 0, UIntPtr.Zero); }
     public static void Button(string name, bool down) {
         if (name.StartsWith("wheel")) { if (down) mouse_event(0x0800, 0, 0, name == "wheel-up" ? 120 : -120, UIntPtr.Zero); return; }
@@ -76,9 +87,26 @@ public static class Win32Focus {
         mouse_event(down ? flag : flag << 1, 0, 0, 0, UIntPtr.Zero);
     }
     public static void Key(int key, bool down) {
-        bool extended = (key >= 0x21 && key <= 0x28) || key == 0x2D || key == 0x2E || key == 0x5B;
+        bool extended = (key >= 0x21 && key <= 0x28) || key == 0x2D || key == 0x2E || (key >= 0x5B && key <= 0x5D)
+            || key == 0x6F || key == 0x90 || key == 0xA3 || key == 0xA5;
         keybd_event((byte)key, (byte)MapVirtualKey((uint)key, 0), (extended ? 1u : 0u) | (down ? 0u : 2u), UIntPtr.Zero);
     }
+    public static void Letter(char letter) {
+        IntPtr layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero));
+        int found = VkKeyScanEx(letter, layout);
+        int key = found & 0xFF;
+        if (found < 0 || found > 0x7FF || MapVirtualKeyEx((uint)key, 2, layout) > 0xFFFF) {
+            SendInput(2, new[] { new Typed { type = 1, letter = letter, flags = 4 }, new Typed { type = 1, letter = letter, flags = 6 } }, 40);
+            return;
+        }
+        for (int bit = 0; bit < 3; bit++) if ((found & (0x100 << bit)) != 0) Key(0x10 + bit, true);
+        Key(key, true);
+        System.Threading.Thread.Sleep(15);
+        Key(key, false);
+        for (int bit = 0; bit < 3; bit++) if ((found & (0x100 << bit)) != 0) Key(0x10 + bit, false);
+    }
+    static System.Threading.Timer limit = new System.Threading.Timer(delegate { System.Diagnostics.Process.GetCurrentProcess().Kill(); });
+    public static void Limit(int milliseconds) { limit.Change(milliseconds, -1); }
     public static void Focus(long hwndVal) {
         IntPtr h = new IntPtr(hwndVal);
         if (h == IntPtr.Zero) return;
@@ -91,6 +119,8 @@ public static class Win32Focus {
 $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
 $script:nodes = @{}
 $script:nextId = 0
+$script:tree = ""
+$script:held = @{}
 
 function Get-NodeActions($node, $role) {
     $actions = New-Object System.Collections.ArrayList
@@ -174,9 +204,21 @@ function Walk-Node($node, $depth, $winName, $out) {
     }
 }
 
+function Get-Windows {
+    $win = $walker.GetFirstChild([System.Windows.Automation.AutomationElement]::RootElement)
+    while ($win -ne $null) {
+        try {
+            $hwnd = $win.GetCurrentPropertyValue([System.Windows.Automation.AutomationElement]::NativeWindowHandleProperty)
+            if (-not [Win32Focus]::IsHungAppWindow([IntPtr]$hwnd)) { $win }
+        } catch {}
+        try { $win = $walker.GetNextSibling($win) } catch { return }
+    }
+}
+
 function Handle-Tree($req) {
     $script:nodes = @{}
     $script:nextId = 0
+    $script:tree = [guid]::NewGuid().ToString()
     $filter = ""
     if ($req.window) { $filter = ([string]$req.window).ToLower() }
     $fg = [Win32Focus]::GetForeground()
@@ -184,9 +226,7 @@ function Handle-Tree($req) {
     $matchedPids = @{}
     $topNodes = New-Object System.Collections.ArrayList
 
-    $root = [System.Windows.Automation.AutomationElement]::RootElement
-    $win = $walker.GetFirstChild($root)
-    while ($win -ne $null) {
+    foreach ($win in Get-Windows) {
         try {
             $c = $win.Current
             $r = $c.BoundingRectangle
@@ -212,7 +252,6 @@ function Handle-Tree($req) {
                 }
             }
         } catch {}
-        try { $win = $walker.GetNextSibling($win) } catch { break }
     }
 
     $elements = New-Object System.Collections.ArrayList
@@ -224,12 +263,12 @@ function Handle-Tree($req) {
         }
         Walk-Node $entry.node 0 $wname $elements
     }
-    return @{ ok = $true; windows = @($windows); elements = @($elements) }
+    return @{ ok = $true; tree = $script:tree; windows = @($windows); elements = @($elements) }
 }
 
 function Handle-Invoke($req) {
     $id = [int]$req.id
-    if (-not $script:nodes.ContainsKey($id)) {
+    if ($req.tree -ne $script:tree -or -not $script:nodes.ContainsKey($id)) {
         return @{ ok = $false; error = "element #$id not found in current snapshot; call vm_ui again" }
     }
     $el = $script:nodes[$id]
@@ -274,7 +313,7 @@ function Handle-Invoke($req) {
 
 function Handle-SetValue($req) {
     $id = [int]$req.id
-    if (-not $script:nodes.ContainsKey($id)) {
+    if ($req.tree -ne $script:tree -or -not $script:nodes.ContainsKey($id)) {
         return @{ ok = $false; error = "element #$id not found in current snapshot; call vm_ui again" }
     }
     $el = $script:nodes[$id]
@@ -303,9 +342,7 @@ function Handle-SetValue($req) {
 
 function Handle-FocusWindow($req) {
     $needle = ([string]$req.window).ToLower()
-    $root = [System.Windows.Automation.AutomationElement]::RootElement
-    $win = $walker.GetFirstChild($root)
-    while ($win -ne $null) {
+    foreach ($win in Get-Windows) {
         try {
             $c = $win.Current
             $wname = if ($c.Name) { ($c.Name -replace '\s+', ' ').Trim() } else { "" }
@@ -336,7 +373,6 @@ function Handle-FocusWindow($req) {
                 }
             }
         } catch {}
-        try { $win = $walker.GetNextSibling($win) } catch { break }
     }
     return @{ ok = $false; error = "no window matching '$($req.window)'" }
 }
@@ -344,11 +380,23 @@ function Handle-FocusWindow($req) {
 function Handle-Input($req) {
     foreach ($event in $req.events) {
         if ($null -ne $event.key) { [Win32Focus]::Key($event.key, $event.down) }
+        elseif ($event.letter) { [Win32Focus]::Letter($event.letter) }
         elseif ($event.button) { [Win32Focus]::Button($event.button, $event.down) }
         else { [Win32Focus]::Move($event.x, $event.y) }
+        $name = "$($event.key)$($event.button)"
+        if ($event.down) { $script:held[$name] = $event } else { $script:held.Remove($name) }
         Start-Sleep -Milliseconds 15
     }
     return @{ ok = $true }
+}
+
+function Handle-Paste($req) {
+    $data = New-Object System.Windows.Forms.DataObject
+    $data.SetText([string]$req.text, "UnicodeText")
+    $data.SetData("ExcludeClipboardContentFromMonitorProcessing", $true)
+    [System.Windows.Forms.Clipboard]::SetDataObject($data, $true, 10, 50)
+    $ctrlV = @{ key = 0x11; down = $true }, @{ key = 0x56; down = $true }, @{ key = 0x56; down = $false }, @{ key = 0x11; down = $false }
+    return Handle-Input @{ events = $ctrlV }
 }
 
 function Handle-Screenshot($req) {
@@ -381,11 +429,11 @@ while (((Get-Date) - $used).TotalMinutes -lt 10) {
         Remove-Item $request.FullName
         $rawReq = (New-Object IO.StreamReader $claimed).ReadToEnd()
         $claimed.Dispose()
-        $used = Get-Date
         Get-ChildItem "$dir\*-*" | Where-Object LastWriteTime -lt (Get-Date).AddMinutes(-1) | Remove-Item -ErrorAction SilentlyContinue
         try {
             $reqObj = if ($rawReq.Trim().StartsWith("{")) { $rawReq | ConvertFrom-Json } else { @{ op = "tree" } }
             $op = [string]$reqObj.op
+            if ($op -notin "screenshot", "input", "paste") { [Win32Focus]::Limit(30000) }
             if ($op -eq "invoke") {
                 $res = Handle-Invoke $reqObj
             } elseif ($op -eq "set_value") {
@@ -396,18 +444,26 @@ while (((Get-Date) - $used).TotalMinutes -lt 10) {
                 $res = Handle-Screenshot $reqObj
             } elseif ($op -eq "input") {
                 $res = Handle-Input $reqObj
+            } elseif ($op -eq "paste") {
+                $res = Handle-Paste $reqObj
             } else {
                 $res = Handle-Tree $reqObj
             }
         } catch {
             $res = @{ ok = $false; error = "$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))" }
         }
+        [Win32Focus]::Limit(-1)
         $json = $res | ConvertTo-Json -Depth 6 -Compress
         [IO.File]::WriteAllText("$dir\tmp-$id", $json, [Text.UTF8Encoding]::new($false))
         Move-Item -Force "$dir\tmp-$id" "$dir\resp-$id"
+        $used = Get-Date
+    } elseif ($script:held.Count -and ((Get-Date) - $used).TotalSeconds -gt 15) {
+        $up = $script:held.Values | ForEach-Object { @{ key = $_.key; button = $_.button; down = $false } }
+        [void](Handle-Input @{ events = @($up) })
     }
     Start-Sleep -Milliseconds 25
 }
+Get-ChildItem $dir | Where-Object Name -notlike "req-*" | Remove-Item
 """
 
 LINUX_UI_HELPER = r'''
@@ -906,7 +962,9 @@ def _windows_rpc(vm: Vm, payload: dict[str, Any]) -> dict[str, Any]:
 
     The request is written once, however long the pickup takes: a repeated one would type or click twice. The helper leaves
     one alone after a minute, when nobody waits for that click any more. The folder is named after the helper's code, so
-    a helper left running by another version is never asked.
+    a helper left running by another version is never asked, and a second one of the same version ends at once: whoever
+    waits long starts one, and each knows only its own elements. It leaves out windows that do not respond, ends itself
+    when one blocks it for 30 seconds, and lets go of every key when no request came for 15.
 
     @agent gemini-4-neon
     @agent claude-opus-5-6
@@ -943,12 +1001,12 @@ def _windows_rpc(vm: Vm, payload: dict[str, Any]) -> dict[str, Any]:
     return {"ok": False, "error": "Windows UI helper failed to start"}
 
 
-def capture_desktop(vm: Vm) -> bytes:
-    """Capture the Windows desktop from inside the guest: PNG, or JPEG when it travels over SSH.
+def capture_desktop(vm: Vm, jpeg: bool = False) -> bytes:
+    """Capture the Windows desktop from inside the guest: PNG, or JPEG on request and when it travels over SSH.
 
     @agent claude-opus-5-6
     """
-    res = _windows_rpc(vm, {"op": "screenshot", "jpeg": bool(vm.ssh)})
+    res = _windows_rpc(vm, {"op": "screenshot", "jpeg": jpeg or bool(vm.ssh)})
     data = None
     for _ in range(20 if res.get("ok") else 0):
         if data := read_guest(vm, res["path"]):
@@ -957,6 +1015,18 @@ def capture_desktop(vm: Vm) -> bytes:
     if not data:
         die(f"capturing the desktop failed: {res.get('error', 'no image')}")
     return data
+
+
+def paste_text(vm: Vm, text: str) -> None:
+    """Paste any text into the focused Windows control. It stays in the clipboard, but out of the clipboard's history.
+
+    Injecting it as characters is no choice: Windows' new Notepad shows a fast row of them as copies of the last one.
+
+    @agent claude-opus-5-6
+    """
+    res = _windows_rpc(vm, {"op": "paste", "text": text.replace("\r\n", "\n").replace("\n", "\r\n")})
+    if not res.get("ok"):
+        die(f"pasting failed: {res.get('error', 'no answer')}")
 
 
 class GuestInput:
@@ -1153,7 +1223,11 @@ def _normalize_elements(raw_elements: list[dict[str, Any]]) -> list[dict[str, An
 def snapshot_ui(vm: Vm, window: str | None = None) -> UiSnapshot:
     """Capture and cache a fresh accessibility snapshot (windows + indexed elements) for `vm`.
 
+    Windows' helper numbers its elements anew for every snapshot, whoever takes it. Each one carries the name of its tree, so
+    the helper can refuse an index that means something else by now.
+
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     global _SNAPSHOT_SEQ
     if vm.os == "windows":
@@ -1172,7 +1246,7 @@ def snapshot_ui(vm: Vm, window: str | None = None) -> UiSnapshot:
     raw_windows = data.get("windows") or []
     if isinstance(raw_windows, dict):
         raw_windows = [raw_windows]
-    elements = _normalize_elements(list(raw_elements))
+    elements = [{**el, "tree": data.get("tree")} for el in _normalize_elements(list(raw_elements))]
     windows = [w for w in raw_windows if isinstance(w, dict) and w.get("w", 0) > 0 and w.get("h", 0) > 0]
     _SNAPSHOT_SEQ += 1
     snap = UiSnapshot(
@@ -1257,6 +1331,7 @@ def perform_action(
     """Invoke a semantic accessibility action (e.g. `invoke`, `toggle`, `select`, `click`) on a control.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     if element_index is not None:
         el = get_cached_element(vm, element_index, snapshot_id=snapshot_id)
@@ -1269,7 +1344,7 @@ def perform_action(
         raise ValueError("specify element_index or text")
 
     if vm.os == "windows":
-        res = _windows_rpc(vm, {"op": "invoke", "id": el["id"], "action": action or ""})
+        res = _windows_rpc(vm, {"op": "invoke", "id": el["id"], "tree": el["tree"], "action": action or ""})
     elif vm.os == "linux":
         res = _linux_rpc(vm, {"op": "invoke", "id": el["id"], "action": action or ""})
     else:
@@ -1292,6 +1367,7 @@ def set_element_value(
     """Write arbitrary Unicode `value` directly to an editable control and verify readback.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     if element_index is not None:
         el = get_cached_element(vm, element_index, snapshot_id=snapshot_id)
@@ -1304,7 +1380,7 @@ def set_element_value(
         raise ValueError("specify element_index or text")
 
     if vm.os == "windows":
-        res = _windows_rpc(vm, {"op": "set_value", "id": el["id"], "value": value})
+        res = _windows_rpc(vm, {"op": "set_value", "id": el["id"], "tree": el["tree"], "value": value})
     elif vm.os == "linux":
         res = _linux_rpc(vm, {"op": "set_value", "id": el["id"], "value": value})
     else:

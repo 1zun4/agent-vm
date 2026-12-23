@@ -1,4 +1,8 @@
-"""Device hub: lists, boots, streams and drives VMs over the part of expo-device-hub's HTTP API that T3 Code speaks."""
+"""Device hub: lists, boots, streams and drives VMs over the part of expo-device-hub's HTTP API that T3 Code speaks.
+
+A disposable VM goes away when it stops, a kept one keeps its disk, and a permanent machine is somebody's own computer: run
+by a systemd unit or on another host, and never stopped by the hub itself.
+"""
 
 from __future__ import annotations
 
@@ -14,7 +18,8 @@ import os
 import struct
 import threading
 import time
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterable
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 import uvicorn
@@ -27,8 +32,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from . import core, limits
-from .display import Display, watching
-from .input import SHIFTED
+from .display import LEFT, RETURN, RIGHT, SHIFT, SUPER, TAB, WHEEL_DOWN, WHEEL_UP, Display, watching
 from .mcp_server import mcp
 from .screen import capture_image
 
@@ -37,15 +41,13 @@ LOG = logging.getLogger(__name__)
 OS_NAMES = {"windows": "Windows 11", "linux": "Ubuntu 24.04", "macos": "macOS 14"}
 SHORT_NAMES = {"windows": "win", "linux": "linux", "macos": "mac"}
 SHELLS = {
-    "windows": "PowerShell as SYSTEM; add --desktop to run as user ci in the visible session",
-    "linux": "sh as root; add --desktop to run as user ci in the visible session",
-    "macos": "zsh as user ci",
+    "windows": "PowerShell as SYSTEM; add --desktop to run as user {user} in the visible session",
+    "linux": "sh as root; add --desktop to run as user {user} in the visible session",
+    "macos": "zsh as user {user}",
 }
 KEEP_ALIVE, SEED, END = 0, 4, 7
 TOUCH, BUTTON, KEY, SCROLL, PASTE = 0x03, 0x04, 0x06, 0x0B, 0x12
 SCREEN_CONFIG, INPUT_ADMITTED, PASTE_RESULT = 0x82, 0x83, 0x92
-LEFT, RIGHT, WHEEL_UP, WHEEL_DOWN = 1, 4, 8, 16
-SHIFT, SUPER, TAB, RETURN = 0xFFE1, 0xFFEB, 0xFF09, 0xFF0D
 
 KEYSYMS: dict[int, int] = {
     **{4 + i: ord(c) for i, c in enumerate("abcdefghijklmnopqrstuvwxyz1234567890")},
@@ -60,12 +62,15 @@ KEYSYMS: dict[int, int] = {
 }
 
 BOOT_SECONDS = 170
+LOOK_SECONDS = 4
+LOOKS: dict[str, Future[bool]] = {}
+ANSWERED: dict[str, float] = {}
 STOPPED: dict[str, str] = {}
 STOPPING: set[str] = set()
 
 
 def vms(builds: bool = False) -> list[core.Vm]:
-    """Return the VMs a hub shows: not a machine that runs without a container, and a build only when asked for.
+    """Return the VMs a hub shows, a build only when asked for.
 
     @agent claude-opus-5-6
     """
@@ -73,7 +78,7 @@ def vms(builds: bool = False) -> list[core.Vm]:
     for path in sorted(core.runs_dir().glob("*/state.json")):
         with contextlib.suppress(OSError, ValueError):
             vm = core.Vm(path.parent.name)
-            if vm.state and not vm.external and (builds or not vm.name.startswith("build-")):
+            if vm.state and (builds or not vm.name.startswith("build-")):
                 found.append(vm)
     return found
 
@@ -86,15 +91,39 @@ def listed_vm(name: str) -> core.Vm | None:
     return next((vm for vm in vms() if vm.name == name), None)
 
 
-def runs(vm: core.Vm) -> bool:
-    """Return whether a VM runs and is not being stopped. One that was started again loses its old end reason.
+def on(found: Iterable[core.Vm]) -> set[str]:
+    """Return the names of the VMs that run, after 4 seconds at most.
+
+    A container's silence is an error: its VM must not be taken for gone. A permanent machine that is silent counts as off,
+    but for a minute after its last answer as on, because others may be using its only channel. There is never more than one
+    look at it under way.
 
     @agent claude-opus-5-6
     """
-    if not vm.running() or vm.name in STOPPING:
-        return False
-    STOPPED.pop(vm.name, None)
-    return True
+
+    def look(vm: core.Vm) -> bool:
+        runs = vm.running()
+        ANSWERED[vm.name] = time.monotonic() if runs else -math.inf
+        return runs
+
+    pool, checks, names = ThreadPoolExecutor(), [], set()
+    for vm in found:
+        if not vm.external or vm.name not in LOOKS or LOOKS[vm.name].done():
+            LOOKS[vm.name] = pool.submit(look, vm)
+        checks.append((vm, LOOKS[vm.name]))
+    pool.shutdown(wait=False)
+    deadline = time.monotonic() + LOOK_SECONDS
+    for vm, check in checks:
+        try:
+            runs = check.result(max(0.0, deadline - time.monotonic()))
+        except (OSError, RuntimeError, ValueError, LookupError) as error:
+            if not vm.external:
+                raise RuntimeError(str(error) or f"{vm.name} gives no answer") from None
+            runs = not check.done() and time.monotonic() - ANSWERED.get(vm.name, -math.inf) < 60
+        if runs and vm.name not in STOPPING:
+            names.add(vm.name)
+            STOPPED.pop(vm.name, None)
+    return names
 
 
 def guide(vm: core.Vm) -> str:
@@ -102,13 +131,22 @@ def guide(vm: core.Vm) -> str:
 
     @agent claude-opus-5-6
     """
-    end = (
-        "That deletes the VM and its disk. Without a viewer or a command it does so by itself after 30 minutes."
-        if vm.disposable
-        else "That shuts the VM down and keeps its disk. Without a viewer or a command it does so by itself after 2 hours."
-    )
+    if vm.external:
+        about = f"This is {vm.label}, somebody's own computer and not a test VM"
+        end = (
+            "Call device_close when you are done, it only detaches. Turning the machine off, resetting it and changing "
+            "what is on it beyond your task are its owner's to do."
+        )
+    else:
+        about = "This is a virtual PC"
+        end = "Call device_close with shutdown: true when you are done. " + (
+            "That deletes the VM and its disk. Without a viewer or a command it does so by itself after 30 minutes."
+            if vm.disposable
+            else "That shuts the VM down and keeps its disk. Without a viewer or a command it does so by itself after 2 hours."
+        )
+    note = f"\n{vm.state['note']}" if vm.state.get("note") else ""
     return f"""\
-This is a virtual PC: agent-vm drives it, not agent-device.
+{about}: agent-vm drives it, not agent-device.{note}
 With the agent-vm MCP tools, pass name="{vm.name}": vm_ui lists controls with #index handles, vm_click, vm_set_value, \
 vm_type, vm_key, vm_scroll and vm_drag act on them, vm_batch runs several steps at once, vm_screenshot looks, vm_exec \
 runs a command, vm_copy moves files.
@@ -116,13 +154,15 @@ Without them, use the CLI:
   agent-vm ui {vm.name} --window 'App'
   agent-vm click {vm.name} --text 'Install'
   agent-vm type {vm.name} 'text' --enter
-  agent-vm exec {vm.name} '<command>'  # {SHELLS[vm.os]}
+  agent-vm exec {vm.name} '<command>'  # {SHELLS[vm.os].format(user=vm.user)}
   agent-vm cp {vm.name} ./setup.exe ':<path in the VM>'
-Call device_close with shutdown: true when you are done. {end}"""
+{end}"""
 
 
 def devices() -> list[dict[str, Any]]:
     """List golden images and snapshots as stopped devices, and VMs with their state.
+
+    The state of a permanent machine is written by hand. A mistake in it is shown with that machine and hides no other.
 
     @agent claude-opus-5-6
     """
@@ -138,11 +178,26 @@ def devices() -> list[dict[str, Any]]:
     for path in sorted(core.snapshots_dir().glob("*/snapshot.json")):
         meta = json.loads(path.read_text())
         found.append(device(f"from-{path.parent.name}", meta["os"], meta["tag"], "New disposable VM from snapshot"))
-    for vm in vms():
-        booted = runs(vm)
-        if booted or not vm.disposable:
-            shown = device(vm.name, vm.os, vm.name, "Disposable VM" if vm.disposable else "Kept VM", booted)
-            found.append({**shown, "agentTool": {"command": "agent-vm", "guide": guide(vm)}})
+    listed = vms()
+    booted = on(listed)
+    for vm in listed:
+        if vm.external:
+            try:
+                state = vm.occupied() or ("shutting down" if vm.name in STOPPING or vm.stopping() else "")
+                version = f"Permanent, {state}" if state else "Permanent"
+                shown, about = device(vm.name, vm.os, "", version, vm.name in booted), guide(vm)
+            except (LookupError, TypeError, AttributeError) as error:
+                LOG.exception("%s has a mistake", vm.dir / "state.json")
+                about = f"Permanent, mistake in state.json: {error!r}"
+                shown = device(vm.name, "windows", "", about)
+            shown["name"] = vm.label
+            shown["agentTool"] = {"command": "agent-vm", "guide": about, "mayShutDown": False}
+        elif vm.disposable and vm.name not in booted:
+            continue
+        else:
+            shown = device(vm.name, vm.os, vm.name, "Disposable VM" if vm.disposable else "Kept VM", vm.name in booted)
+            shown["agentTool"] = {"command": "agent-vm", "guide": guide(vm)}
+        found.append(shown)
     return found
 
 
@@ -167,17 +222,22 @@ def wait_painted(vm: core.Vm) -> None:
 def boot(device_id: str) -> str:
     """Start the VM behind a device id, unless it runs already, and return the VM's name.
 
-    A kept VM starts with the size it had before.
+    A kept VM starts with the size it had before, a permanent machine through its own unit.
 
     @agent claude-opus-5-6
     """
     if vm := listed_vm(device_id):
-        if vm.name in STOPPING:
-            core.die(f"{vm.name} is still shutting down; try again in a moment")
+        if vm.name in STOPPING or vm.stopping():
+            core.die(f"{vm.label} is still shutting down; try again in a moment")
         if not vm.running():
+            if state := vm.occupied():
+                core.die(f"{vm.label} cannot start: {state}")
             STOPPED.pop(vm.name, None)
-            size = {key: vm.state.get(key) for key in ("ram", "cpus", "gpu")}
-            wait_painted(core.up_vm(vm.name, wait=2.5, **size))
+            if vm.external:
+                core.up_vm(vm.name, wait=2.5)
+            else:
+                size = {key: vm.state.get(key) for key in ("ram", "cpus", "gpu")}
+                wait_painted(core.up_vm(vm.name, wait=2.5, **size))
         return vm.name
 
     kind, _, image = device_id.partition("-")
@@ -210,7 +270,8 @@ def boot(device_id: str) -> str:
 def stop(name: str, reason: str, hurry: Callable[[], bool] = lambda: False) -> None:
     """Stop a VM and tell its viewers why.
 
-    `STOPPED` keeps the reason for viewers that come back later, and the name from going to another VM.
+    `STOPPED` keeps the reason for viewers that come back later, until the VM runs again, and a disposable VM's name from
+    going to another one.
 
     @agent claude-opus-5-6
     """
@@ -273,7 +334,7 @@ class Guard:
         found = []
         for vm in vms(builds=True):
             try:
-                if vm.name not in self.stuck and runs(vm):
+                if not vm.external and vm.name not in self.stuck | STOPPING and vm.running():
                     found.append(self.measure(vm))
             except (OSError, RuntimeError):
                 LOG.exception("%s does not answer", vm.name)
@@ -344,22 +405,6 @@ class Hand:
             self.display.pointer(0, x, y)
             await asyncio.sleep(0.01)
 
-    async def type(self, text: str) -> bool:
-        """Type up to 10,000 ASCII characters on a US layout, no faster than QEMU passes keys on; false if some are left out."""
-        complete = len(text) <= 10_000
-        for char in text[:10_000]:
-            if char in "\n\t":
-                keys = (RETURN if char == "\n" else TAB,)
-            elif " " <= char <= "~":
-                key = ord(SHIFTED.get(char, char.lower()))
-                keys = (SHIFT, key) if char in SHIFTED or char.isupper() else (key,)
-            else:
-                complete = False
-                continue
-            self.display.chord(*keys)
-            await asyncio.sleep(0.02 * len(keys))
-        return complete
-
     async def handle(self, message: bytes) -> bytes | None:
         """Act on one message of a viewer and return the answer, if it gets one. Unknown and broken ones do nothing."""
         try:
@@ -375,7 +420,8 @@ class Hand:
             elif tag == BUTTON:
                 self.display.chord(*{"home": (SUPER,), "app_switcher": (SUPER, TAB)}.get(str(body["button"]), ()))
             elif tag == PASTE:
-                done = await self.type(str(body["text"]))
+                text = str(body["text"])
+                done = await self.display.type(text[:10_000]) and len(text) <= 10_000
                 return bytes([PASTE_RESULT]) + json.dumps({"requestId": body["requestId"], "ok": done}).encode()
         except (ValueError, LookupError, TypeError):
             pass
@@ -396,7 +442,7 @@ def watchable(name: str) -> core.Vm:
     """
     vm = listed_vm(name)
     try:
-        if vm is not None and runs(vm):
+        if vm is not None and on([vm]):
             return vm
     except RuntimeError as error:
         raise LookupError(str(error)) from None
@@ -515,7 +561,7 @@ async def control(websocket: WebSocket) -> None:
                 await websocket.send_bytes(bytes([SCREEN_CONFIG]) + json.dumps(screen).encode())
                 await websocket.send_bytes(bytes([INPUT_ADMITTED]))
             await asyncio.sleep(1)
-        await websocket.close(4001, ended(name, display)[:120])
+        await websocket.close(4001, ended(name, display).encode()[:120].decode(errors="ignore"))
 
     with contextlib.suppress(WebSocketDisconnect), watching(vm) as display:
         hand = Hand(display)
