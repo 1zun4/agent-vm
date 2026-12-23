@@ -1,0 +1,13 @@
+{
+  "date": "2026-12-23",
+  "change": "fix: lost disks, late memory guard",
+  "tool": "claude-code",
+  "models": [
+    {
+      "model": "claude-opus-5-6",
+      "provider": "anthropic",
+      "tokens": { "input": 14, "cachedInput": 4622956, "cacheWrite": 22518, "output": 12339 },
+      "usd": 1.28
+    }
+  ]
+}

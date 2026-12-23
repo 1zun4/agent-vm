@@ -19,6 +19,7 @@ from .input import pointer, qcode, resolve_target, run_batch, send_keys, text_ke
 from .input import scroll as do_scroll
 from .screen import (
     ACTIVE_RECORDERS,
+    MAX_FRAMES,
     SessionRecorder,
     capture_image,
     check_changed,
@@ -179,8 +180,8 @@ def vm_list() -> str:
 
     @agent gemini-4-neon
     """
-    core.sweep_stopped()
-    return core.list_state()
+    _call(core.sweep_stopped)
+    return _call(core.list_state)[0]
 
 
 @mcp.tool()
@@ -197,7 +198,7 @@ def vm_up(
 
     @agent gemini-4-neon
     """
-    core.sweep_stopped()
+    _call(core.sweep_stopped)
     vm, _ = _call(
         core.up_vm,
         name=name,
@@ -836,6 +837,7 @@ def vm_exec(
 
     Windows note: when `desktop=False`, commands run as SYSTEM (`$env:CI_HOME` is set to `C:\\Users\\ci`; use `C:\\Users\\ci\\AppData\\...` or `desktop=True` for user `ci`'s profile and GUI).
     Pass `desktop=True` to run in user `ci`'s visible desktop session and wait; `detach=True` launches a GUI app there and returns immediately.
+    A detached job does not count as use: with a hub, a VM without a call or viewer stops after 30 minutes (2 hours with `keep=True`), so look in on it.
     On Linux, pass `user="ci"` to run fast non-GUI commands as `ci` instead of root.
 
     @agent gemini-4-neon
@@ -912,7 +914,8 @@ def vm_record_stop(name: str, output: str, width: int = 960) -> str:
         raise VmError(f"no active recording on {name}; call vm_record_start first")
     (path, count), _ = _call(rec.stop_and_save, output, width=width)
     size_kb = path.stat().st_size / 1024
-    return f"saved {path} ({count} frames, {size_kb:.0f} KB)"
+    full = "; it was full, what came after that is missing" if count == MAX_FRAMES else ""
+    return f"saved {path} ({count} frames, {size_kb:.0f} KB){full}"
 
 
 def main() -> None:

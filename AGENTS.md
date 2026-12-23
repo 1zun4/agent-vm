@@ -12,6 +12,9 @@ src/agent_vm/
   setup.py       Host diagnostics (`doctor`), MCP client wiring, upstream Windows payload downloads
   cli.py         `agent-vm` CLI
   mcp_server.py  Persistent `agent-vm-mcp` server
+  limits.py      When a VM may start and when it has to stop: pure functions over bytes and seconds
+  display.py     Live display over one shared VNC connection: frames for viewers, pointer and keys
+  hub.py         `agent-vm hub` for T3 Code's Device panel: HTTP API, touch and key mapping, memory watchdog, `/mcp`
 skills/agent-vm/SKILL.md  Installable agent skill (setup + cross-platform testing guide)
 tests/           pytest unit tests
 docs/media/      Recorded Windows, Linux, and macOS demo GIFs
@@ -20,6 +23,16 @@ docs/media/      Recorded Windows, Linux, and macOS demo GIFs
 ## Design references
 
 - [`agent-sh/computer-use-linux`](https://github.com/agent-sh/computer-use-linux) is anchored as an ongoing design/idea reference for accessibility contracts (`snapshot_id` staleness checks, compact `interactive_only` trees, semantic `perform_action` and readback-verified `set_value`, window-scoped observation, per-action `screenshot`/`include_ui` controls, structured `doctor --json`, and Codex/Claude plugin manifests). Keep `agent-vm` dependency-free from host Wayland/X11 compositor plumbing and adapt ideas cleanly across Windows UIA, Linux AT-SPI, and macOS AX/CoreGraphics.
+
+## Invariants
+
+- Containers start only in `core.start_vm`: it holds the start lock, checks `limits.refusal`, caps memory with swap equal to it and sets `--oom-score-adj 1000`. A path around it can run the host out of memory.
+- A VM's disk, container and `state.json` change only inside `Vm.changing()`, and the state is saved before the container starts. Otherwise two starts share a disk, or a container runs that no hub sees.
+- Files in a VM folder without a readable `state.json` are not ours: folder and state of somebody's own machine may be links, and one can lead nowhere for a while. Never delete or reuse them.
+- `Vm.running()` raises when the container runtime gives no answer. Never treat that as off: a disposable VM that is off gets deleted.
+- Whatever keeps a VM busy without a `ctl/*.lock` held or touched has to run in `Vm.in_use()`, or the hub stops the VM as unused.
+- A guest chooses the size of its screen, its output and its files. Bound them before they are held in memory, the hub may have only 512 MiB.
+- The hub's routes, chunk tags and message bytes belong to expo-device-hub's API as T3 Code speaks it. `platform` stays `ios`: released T3 clients reject any other value for a PC.
 
 ## Checks
 

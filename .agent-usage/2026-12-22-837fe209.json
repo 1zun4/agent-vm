@@ -1,0 +1,13 @@
+{
+  "date": "2026-12-22",
+  "change": "feat: device hub",
+  "tool": "claude-code",
+  "models": [
+    {
+      "model": "claude-opus-5-6",
+      "provider": "anthropic",
+      "tokens": { "input": 564, "cachedInput": 157237058, "cacheWrite": 1560722, "output": 500151 },
+      "usd": 49.26
+    }
+  ]
+}

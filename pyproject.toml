@@ -26,6 +26,9 @@ classifiers = [
 dependencies = [
     "mcp>=2.3,<3",
     "pillow>=10.0",
+    "starlette>=1.0",
+    "uvicorn>=0.40",
+    "websockets>=14.0",
 ]
 
 [project.optional-dependencies]

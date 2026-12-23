@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import base64
+import fcntl
 import json
 import socket
+import subprocess
 import threading
+import time
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -14,6 +18,7 @@ from PIL import Image
 
 from agent_vm import cli, core, screen, setup, ui
 from agent_vm import input as vm_input
+from agent_vm.limits import GIB
 
 
 def test_home_dir_env_override(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -315,7 +320,7 @@ def test_unit_vm_is_started_stopped_and_never_deleted(monkeypatch: pytest.Monkey
     monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
     run_dir = tmp_path / "runs" / "desk"
     run_dir.mkdir(parents=True)
-    (run_dir / "state.json").write_text(json.dumps({"os": "windows", "unit": "desk.service", "user": "Ada"}))
+    (run_dir / "state.json").write_text(json.dumps({"os": "windows", "unit": "desk.service", "user": "Ada", "ram": "4G"}))
     active = False
     calls: list[tuple[str, ...]] = []
 
@@ -327,6 +332,7 @@ def test_unit_vm_is_started_stopped_and_never_deleted(monkeypatch: pytest.Monkey
 
     monkeypatch.setattr(core, "systemctl", fake_systemctl)
     monkeypatch.setattr(core, "wait_ready", lambda vm, minutes: None)
+    monkeypatch.setattr(core, "ensure_memory", mock.Mock())
     monkeypatch.setattr(core, "run_runtime", mock.Mock(side_effect=AssertionError("no container for unit VMs")))
 
     core.sweep_stopped()
@@ -349,18 +355,18 @@ def test_unit_vm_is_started_stopped_and_never_deleted(monkeypatch: pytest.Monkey
 
 
 def test_unit_vm_screen_is_captured_in_the_guest(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Verify unit VMs are captured through the guest helper instead of QMP or VNC.
+    """Verify unit VMs are captured through the guest helper instead of QMP or VNC, on a 5K monitor too.
 
     @agent claude-opus-5-6
     """
     png = tmp_path / "screen.png"
-    Image.new("RGB", (64, 36), "red").save(png)
+    Image.new("RGB", (5120, 2880), "red").save(png)
     vm = mock.Mock(unit="desk.service")
     vm.name = "desk"
     monkeypatch.setattr(screen, "capture_desktop", lambda _: png.read_bytes())
     monkeypatch.setattr(screen, "qmp", mock.Mock(side_effect=AssertionError("QMP cannot read this display")))
-    assert screen.capture_image(vm).size == (64, 36)
-    assert screen.SIZES.pop("desk") == (64, 36)
+    assert screen.capture_image(vm).size == (5120, 2880)
+    assert screen.SIZES.pop("desk") == (5120, 2880)
 
 
 def test_ssh_vm_speaks_the_guest_agent_protocol(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -411,6 +417,19 @@ def test_ssh_vm_speaks_the_guest_agent_protocol(monkeypatch: pytest.MonkeyPatch,
             blocked()
     core.sweep_stopped()
     assert run_dir.exists()
+
+
+def test_a_shared_channel_has_one_user_at_a_time() -> None:
+    """Verify the next thread keeps its lock when it gets the channel at the very moment the last one lets go.
+
+    @agent claude-opus-5-6
+    """
+    channel = core.SshChannel.__new__(core.SshChannel)
+    following = mock.Mock()
+    channel.lock = mock.Mock(close=lambda: setattr(channel, "lock", following))
+    channel.__exit__(None)
+    assert channel.lock is following
+    following.close.assert_not_called()
 
 
 def test_guest_input_events_for_ssh_vms(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -534,3 +553,281 @@ def test_every_key_is_up_when_typing_returns(monkeypatch: pytest.MonkeyPatch) ->
         ("input-send-event", [("minus", True)]),
         ("input-send-event", [("minus", False)]),
     ]
+
+
+def test_unit_vm_needs_memory_like_any_other(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify a unit starts under the start lock, only when its RAM is known and fits, and that VMs after it count it.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
+    run_dir = tmp_path / "runs" / "desk"
+    run_dir.mkdir(parents=True)
+    state = {"os": "windows", "unit": "desk.service", "user": "Ada"}
+    (run_dir / "state.json").write_text(json.dumps(state))
+    started = []
+
+    def fake_systemctl(*args: str) -> mock.Mock:
+        if args[0] == "start":
+            with (tmp_path / "start.lock").open() as lock, pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            started.append(args[1])
+        return mock.Mock(returncode=0 if args[0] == "start" or started else 3, stdout="", stderr="")
+
+    monkeypatch.setattr(core, "systemctl", fake_systemctl)
+    monkeypatch.setattr(core, "wait_ready", lambda vm, minutes: None)
+    monkeypatch.setattr(core, "run_runtime", lambda *args, **_: subprocess.CompletedProcess(args, 0, "", ""))
+    monkeypatch.setattr(core, "unit_memory", lambda unit: GIB)
+    monkeypatch.setattr(core, "host_memory", lambda: (7 * GIB, 32 * GIB))
+    with pytest.raises(SystemExit, match='"ram": "16G"'):
+        core.up_vm("desk")
+    (run_dir / "state.json").write_text(json.dumps({**state, "ram": "4G"}))
+    with pytest.raises(SystemExit, match="not enough free memory to start desk: it can use up to 6.0 GiB"):
+        core.up_vm("desk")
+    assert not started
+    monkeypatch.setattr(core, "host_memory", lambda: (8 * GIB, 32 * GIB))
+    core.up_vm("desk")
+    assert started == ["desk.service"]
+    assert core.promised_memory() == 5 * GIB
+
+
+@pytest.fixture
+def guest(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[core.Vm, list[str]]:
+    """A kept Linux VM that is off as soon as somebody asks its guest, and what it was asked.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
+    vm = core.Vm("mine")
+    vm.state = {"os": "linux", "keep": True, "ports": {"ssh": 1}}
+    vm.save()
+    (vm.dir / "ctl").mkdir()
+    asked: list[str] = []
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(str(vm.dir / "ctl" / "qga.sock"))
+    server.listen()
+
+    def serve() -> None:
+        with server, server.accept()[0] as peer, peer.makefile("rb") as stream:
+            for line in stream:
+                request = json.loads(line.lstrip(b"\xff") or b"{}")
+                if token := request.get("arguments", {}).get("id"):
+                    peer.sendall(b"\xff" + json.dumps({"return": token}).encode() + b"\n")
+                elif request:
+                    asked.append(request["execute"])
+
+    threading.Thread(target=serve, daemon=True).start()
+
+    def ssh(command: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        assert command[0] == "ssh"
+        asked.append(command[-1])
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(core, "ssh_key", lambda: tmp_path / "key")
+    monkeypatch.setattr(core.subprocess, "run", ssh)
+    monkeypatch.setattr(core.Vm, "running", lambda _: not {"guest-shutdown", "sudo poweroff"} & set(asked))
+    monkeypatch.setattr(core, "run_runtime", lambda *args, **_: asked.append(args[0]))
+    return vm, asked
+
+
+def test_a_kept_vm_is_shut_down_from_inside(guest: tuple[core.Vm, list[str]]) -> None:
+    """Verify the guest agent is asked and no power button pressed, which a Linux desktop would answer with a question.
+
+    @agent claude-opus-5-6
+    """
+    vm, asked = guest
+    core.power_off(vm)
+    assert asked == ["guest-shutdown"]
+    core.power_off(vm)
+    assert asked == ["guest-shutdown"]
+
+
+def test_a_long_command_does_not_hold_up_the_shutdown(guest: tuple[core.Vm, list[str]]) -> None:
+    """Verify the guest is asked over SSH, with the power button as the last way, while its agent is occupied.
+
+    @agent claude-opus-5-6
+    """
+    vm, asked = guest
+    with (vm.dir / "ctl" / "qga.lock").open("w") as command:
+        fcntl.flock(command, fcntl.LOCK_EX)
+        core.power_off(vm)
+    assert asked == ["sudo poweroff", "kill"]
+
+
+def test_a_shutdown_ends_when_there_is_no_time_left(monkeypatch: pytest.MonkeyPatch, guest: tuple[core.Vm, list[str]]) -> None:
+    """Verify a guest that takes long loses the rest of its time as soon as the host runs out of memory.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setattr(core.Vm, "running", lambda _: True)
+    looks = [False, False, True]
+    started = time.monotonic()
+    core.power_off(guest[0], hurry=lambda: looks.pop(0))
+    assert not looks and time.monotonic() - started < 5
+
+
+def test_an_interrupted_or_impossible_copy_leaves_no_disk(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify a disk is complete or absent, the old one survives a failure, and a full file system is refused first.
+
+    A golden image that is only linked is copied too, or the VM would write into it.
+
+    @agent claude-opus-5-6
+    """
+    source, target = tmp_path / "golden", tmp_path / "storage"
+    (tmp_path / "elsewhere").mkdir()
+    source.symlink_to(tmp_path / "elsewhere")
+    (source / "data.img").write_bytes(b"new" * 5000)
+    core.clone_dir(source, target)
+    assert not target.is_symlink()
+    (target / "data.img").write_bytes(b"old")
+    run = subprocess.run
+
+    def full(command: list[str], **how: Any) -> subprocess.CompletedProcess[Any]:
+        if command[0] == "cp":
+            Path(command[-1]).mkdir()
+            return subprocess.CompletedProcess(command, 1, "", "cp: error writing 'data.img': No space left on device")
+        return run(command, **how)
+
+    monkeypatch.setattr(core.subprocess, "run", full)
+    with pytest.raises(SystemExit, match="copying the disk failed: cp: .* No space left on device"):
+        core.clone_dir(source, target)
+    assert [path.name for path in tmp_path.iterdir() if "storage" in path.name] == ["storage"]
+    assert (target / "data.img").read_bytes() == b"old"
+    monkeypatch.setattr(core.shutil, "disk_usage", lambda _: mock.Mock(free=9 * GIB))
+    with pytest.raises(SystemExit, match="not enough free disk space"):
+        core.clone_dir(source, target)
+
+
+def test_a_runtime_that_hangs_is_an_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify a call with a timeout ends, so the hub's memory check never waits for one container.
+
+    @agent claude-opus-5-6
+    """
+    slow = tmp_path / "slow"
+    slow.write_text("#!/bin/sh\nexec sleep 30\n")
+    slow.chmod(0o755)
+    monkeypatch.setenv("AGENT_VM_RUNTIME", str(slow))
+    with pytest.raises(RuntimeError, match="slow does not answer"):
+        core.run_runtime("inspect", timeout=0.1)
+
+
+def test_a_guest_cannot_fill_the_memory_of_this_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify an endless answer of the guest agent is cut off, and an endless file is read up to the limit.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setattr(core, "GUEST_BYTES", 5000)
+    ours, theirs = socket.socketpair()
+
+    def flood() -> None:
+        with theirs, core.contextlib.suppress(OSError):
+            while True:
+                theirs.sendall(b"x" * 1000)
+
+    threading.Thread(target=flood, daemon=True).start()
+    with core.Channel(ours) as channel, pytest.raises(ConnectionError, match="the guest sent more than"):
+        channel.call("guest-exec-status", pid=1)
+
+    agent = mock.MagicMock()
+    agent.__enter__.return_value.call = lambda command, **_: {"buf-b64": base64.b64encode(b"y" * 1000).decode(), "eof": False}
+    monkeypatch.setattr(core, "qga", lambda vm, timeout: agent)
+    assert core.read_guest(mock.Mock(), "/dev/zero") == b"y" * 5000
+
+
+def test_a_mac_cannot_fill_the_memory_of_this_process(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """Verify what a command prints over SSH is returned up to the limit, shown as it comes, or dropped.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
+    monkeypatch.setattr(core, "GUEST_BYTES", 5000)
+    monkeypatch.setattr(core, "ssh_cmd", lambda vm: ["sh", "-c"])
+    vm = core.Vm("mac")
+    vm.state = {"os": "macos"}
+    assert core.guest_exec(vm, "echo out; echo err >&2; exit 3", capture=True) == (3, "out\nerr\n")
+    assert core.guest_exec(vm, "exec sleep 9", timeout=0.2, capture=True) == (124, "")
+    with pytest.raises(ConnectionError, match="the guest sent more than"):
+        core.guest_exec(vm, "yes", capture=True)
+    assert core.guest_exec(vm, "echo shown") == 0
+    assert core.guest_exec(vm, "echo dropped; exit 4", stream=False) == 4
+    assert capfd.readouterr().out == "shown\n"
+    assert core.guest_ready(vm)
+
+
+def test_a_folder_is_packed_next_to_the_vm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify copying a folder in does not fill /tmp, which is memory on many desktops.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
+    vm = core.Vm("linux-1")
+    vm.state = {"os": "linux"}
+    vm.save()
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "run.sh").touch()
+    packed = []
+    channel = mock.MagicMock()
+    monkeypatch.setattr(core, "qga", lambda *_, **__: channel)
+    monkeypatch.setattr(core, "guest_exec", lambda *_, **__: packed.extend(vm.dir.glob("*.tar")) or 0)
+    core.copy_in(vm, str(tmp_path / "app"), "/opt/app")
+    assert packed and not list(vm.dir.glob("*.tar"))
+
+
+def test_run_never_takes_an_existing_vm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify `agent-vm run --name` leaves a VM of that name alone, which it would delete at its end.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
+    vm = core.Vm("mine")
+    vm.state = {"os": "linux", "keep": True}
+    vm.save()
+    monkeypatch.setattr(core, "down_vm", mock.Mock(side_effect=AssertionError("deleted")))
+    with pytest.raises(SystemExit, match="mine exists already"):
+        cli.main(["run", "--os", "linux", "--name", "mine", "true"])
+
+
+def test_down_keep_makes_a_vm_a_kept_one(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify the disk survives the next sweep too.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
+    monkeypatch.setattr(core.Vm, "inspect", lambda _: None)
+    for name in ("w1", "w2"):
+        vm = core.Vm(name)
+        vm.state = {"os": "linux"}
+        vm.save()
+        (vm.dir / "storage").mkdir()
+    core.down_vm("w1", keep=True)
+    core.sweep_stopped()
+    assert [path.name for path in (tmp_path / "runs").iterdir()] == ["w1"]
+    assert (tmp_path / "runs" / "w1" / "storage").exists()
+    core.down_vm("nobody", keep=True)
+    assert [path.name for path in (tmp_path / "runs").iterdir()] == ["w1"]
+
+
+def test_a_recording_is_bounded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify frames are held compressed, and that a full recording takes no more and lets its VM be.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setattr(screen, "MAX_FRAMES", 5)
+    looks: list[int] = []
+
+    def look(_vm: object) -> Image.Image:
+        looks.append(len(looks))
+        return Image.new("RGB", (640, 400), (40 * (len(looks) % 6), 90, 140))
+
+    monkeypatch.setattr(screen, "capture_image", look)
+    recorder = screen.SessionRecorder(mock.Mock(), interval=0.01)
+    recorder._thread.join(5)
+    assert not recorder._thread.is_alive() and len(looks) < 10
+    recorder.add(Image.new("RGB", (640, 400)), caption="too late")
+    assert [frame.caption for frame in recorder.frames] == [""] * 5
+    assert all(len(frame.jpeg) < 20_000 for frame in recorder.frames)
+    monkeypatch.setattr(screen.shutil, "which", lambda _: None)
+    path, count = recorder.stop_and_save(tmp_path / "out.gif")
+    assert count == 5 and Image.open(path).n_frames == 5

@@ -11,7 +11,8 @@ import subprocess
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont
@@ -21,6 +22,45 @@ from .ui import capture_desktop
 
 SIZES: dict[str, tuple[int, int]] = {}
 LAST_THUMB: dict[str, Image.Image] = {}
+MAX_FRAMES = 200
+
+
+def check_size(width: int, height: int, most: int = 4096 * 2304) -> None:
+    """Refuse a screen of more pixels: the guest chooses its size, and this process holds several copies of it.
+
+    @agent claude-opus-5-6
+    """
+    if width * height > most:
+        raise RuntimeError(f"its screen of {width}x{height} is too large to show")
+
+
+def load_image(source: Path | io.BytesIO, most: int = 4096 * 2304) -> Image.Image:
+    """Open a picture of a guest's screen as RGB.
+
+    @agent claude-opus-5-6
+    """
+    with Image.open(source) as image:
+        check_size(*image.size, most)
+        return image.convert("RGB")
+
+
+def strips(y: int, width: int, height: int) -> Iterator[tuple[int, int]]:
+    """Cut a rectangle of raw pixels into rows of about 1 MiB, so reading it never holds the screen a second time.
+
+    @agent claude-opus-5-6
+    """
+    rows = max(1, (1 << 20) // max(width * 4, 1))
+    for top in range(0, height, rows):
+        yield y + top, min(rows, height - top)
+
+
+def paint(image: Image.Image, area: tuple[int, int, int, int], pixels: bytes) -> None:
+    """Put raw 32-bit VNC pixels into `image` at `area`: x, y, width and height.
+
+    @agent claude-opus-5-6
+    """
+    x, y, width, height = area
+    image.paste(Image.frombuffer("RGB", (width, height), pixels, "raw", "BGRX", 0, 1), (x, y))
 
 
 def _recv_exact(sock: socket.socket, size: int) -> bytes:
@@ -41,6 +81,7 @@ def vnc_capture_image(port: int) -> Image.Image:
     """Capture a full framebuffer frame over RFB/VNC directly into a Pillow RGB image.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     with socket.create_connection(("127.0.0.1", port), timeout=30) as s:
         s.sendall(_recv_exact(s, 12))
@@ -52,13 +93,14 @@ def vnc_capture_image(port: int) -> Image.Image:
             raise ConnectionError("VNC refused the connection")
         s.sendall(b"\x01")
         width, height = struct.unpack(">HH", _recv_exact(s, 4))
+        check_size(width, height)
         _recv_exact(s, 16)
         _recv_exact(s, struct.unpack(">I", _recv_exact(s, 4))[0])
         # Request 32-bit little-endian BGRX pixels, raw encoding
         s.sendall(struct.pack(">B3xBBBBHHHBBB3x", 0, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0))
         s.sendall(struct.pack(">BxHi", 2, 1, 0))
         s.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, width, height))
-        pixels = bytearray(width * height * 4)
+        image = Image.new("RGB", (width, height))
         while True:
             kind = _recv_exact(s, 1)[0]
             if kind == 0:
@@ -75,27 +117,22 @@ def vnc_capture_image(port: int) -> Image.Image:
             x, y, w, h, encoding = struct.unpack(">HHHHi", _recv_exact(s, 12))
             if encoding != 0:
                 raise ConnectionError(f"unexpected VNC encoding {encoding}")
-            data = _recv_exact(s, w * h * 4)
-            if x == 0 and y == 0 and w == width and h == height:
-                pixels[:] = data
-            else:
-                for row in range(h):
-                    start = ((y + row) * width + x) * 4
-                    pixels[start : start + w * 4] = data[row * w * 4 : (row + 1) * w * 4]
-    return Image.frombuffer("RGBX", (width, height), bytes(pixels), "raw", "BGRX", 0, 1).convert("RGB")
+            for top, rows in strips(y, w, h):
+                paint(image, (x, top, w, rows), _recv_exact(s, w * rows * 4))
+    return image
 
 
 def capture_image(vm: Vm) -> Image.Image:
     """Capture the current VM screen as a Pillow RGB Image (QMP PPM/PNG with VNC fallback).
 
-    External VMs render into a GL window, a passed-through GPU or on another host, so the guest captures those.
+    External VMs render into a GL window, a passed-through GPU or on another host, so the guest captures those. They are
+    somebody's own computer, whose monitor may have up to 8K.
 
     @agent gemini-4-neon
     @agent claude-opus-5-6
     """
     if vm.external:
-        with Image.open(io.BytesIO(capture_desktop(vm))) as loaded:
-            img = loaded.convert("RGB")
+        img = load_image(io.BytesIO(capture_desktop(vm)), most=7680 * 4320)
         SIZES[vm.name] = img.size
         return img
     stamp = f"{os.getpid()}-{time.time_ns()}"
@@ -117,8 +154,7 @@ def capture_image(vm: Vm) -> Image.Image:
                     png_path = ctl / png_name
                     ch.call("screendump", filename=f"/ctl/{png_name}", format="png")
                     ppm_path = png_path
-            with Image.open(ppm_path) as loaded:
-                img = loaded.convert("RGB")
+            img = load_image(ppm_path)
         except RuntimeError:
             img = None
         finally:
@@ -270,16 +306,24 @@ def save_shot(vm: Vm, label: str, img: Image.Image | None = None) -> tuple[Path,
 
 @dataclass
 class RecordedFrame:
-    """Single frame captured during a VM recording session.
+    """Single frame captured during a VM recording session, held as a JPEG because a recording has up to 200 of them.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
 
     timestamp: float
-    image: Image.Image
+    image: InitVar[Image.Image]
     caption: str = ""
     cursor: tuple[float, float] | None = None
     clicked: bool = False
+    jpeg: bytes = field(init=False)
+
+    def __post_init__(self, image: Image.Image) -> None:
+        self.jpeg = encode_image(image, quality=90)[0]
+
+    def picture(self) -> Image.Image:
+        return load_image(io.BytesIO(self.jpeg))
 
 
 def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -312,7 +356,7 @@ def annotate_frame(
 
     @agent gemini-4-neon
     """
-    src = frame.image
+    src = frame.picture()
     scale = width / src.width if src.width > width else 1.0
     out_w = max(1, round(src.width * scale))
     out_h = max(1, round(src.height * scale))
@@ -357,13 +401,17 @@ def export_gif(
 ) -> Path:
     """Compile recorded frames into an optimized GIF using ffmpeg palettegen (or Pillow fallback).
 
+    It is at most 1280 pixels wide, because Pillow holds every frame of it in memory.
+
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     if not frames:
         raise ValueError("no frames recorded")
+    width = min(width, 1280)
     out_path = Path(output).expanduser()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    rendered = [annotate_frame(f, width=width, badge=badge) for f in frames]
+    rendered = (annotate_frame(f, width=width, badge=badge) for f in frames)
 
     durations: list[float] = []
     for i in range(len(frames)):
@@ -374,7 +422,7 @@ def export_gif(
             durations.append(hold_last)
 
     if shutil.which("ffmpeg"):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=out_path.parent) as tmp:
             tmp_dir = Path(tmp)
             concat_lines: list[str] = []
             for idx, (img, dur) in enumerate(zip(rendered, durations)):
@@ -383,7 +431,7 @@ def export_gif(
                 concat_lines.append(f"file '{frame_path}'")
                 concat_lines.append(f"duration {dur:.3f}")
             # ffmpeg concat demuxer requires repeating the last file without duration
-            concat_lines.append(f"file '{tmp_dir / f'frame-{len(rendered) - 1:04d}.png'}'")
+            concat_lines.append(f"file '{tmp_dir / f'frame-{len(frames) - 1:04d}.png'}'")
             list_file = tmp_dir / "frames.txt"
             list_file.write_text("\n".join(concat_lines) + "\n")
             palette = tmp_dir / "palette.png"
@@ -429,10 +477,10 @@ def export_gif(
             )
         return out_path
 
-    rendered[0].save(
+    next(rendered).save(
         out_path,
         save_all=True,
-        append_images=rendered[1:],
+        append_images=rendered,
         duration=[int(d * 1000) for d in durations],
         loop=0,
         optimize=True,
@@ -441,9 +489,10 @@ def export_gif(
 
 
 class SessionRecorder:
-    """Active per-VM screen recorder that captures action frames and optional periodic ticks.
+    """Active per-VM screen recorder that captures action frames and optional periodic ticks until it is full.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
 
     def __init__(self, vm: Vm, interval: float = 0.0, badge: str = ""):
@@ -459,14 +508,14 @@ class SessionRecorder:
             self._thread.start()
 
     def _loop(self) -> None:
-        while not self._stop.wait(self.interval):
+        while len(self.frames) < MAX_FRAMES and not self._stop.wait(self.interval):
             try:
                 img = capture_image(self.vm)
-                with self._lock:
-                    if not self.frames or visual_diff(self.frames[-1].image, img) >= 0.004:
-                        self.frames.append(RecordedFrame(time.time(), img, caption=""))
+                if not self.frames or visual_diff(self.frames[-1].picture(), img) >= 0.004:
+                    self.add(img)
             except (OSError, RuntimeError, ValueError):
-                pass
+                if not self.vm.running():
+                    return
 
     def add(
         self,
@@ -476,7 +525,8 @@ class SessionRecorder:
         clicked: bool = False,
     ) -> None:
         with self._lock:
-            self.frames.append(RecordedFrame(time.time(), img.copy(), caption=caption, cursor=cursor, clicked=clicked))
+            if len(self.frames) < MAX_FRAMES:
+                self.frames.append(RecordedFrame(time.time(), img, caption=caption, cursor=cursor, clicked=clicked))
 
     def stop_and_save(self, output: str | Path, width: int = 960) -> tuple[Path, int]:
         self._stop.set()
