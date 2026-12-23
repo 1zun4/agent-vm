@@ -28,6 +28,7 @@ docs/media/      Recorded Windows, Linux, and macOS demo GIFs
 
 - Containers start only in `core.start_vm`: it holds the start lock, checks `limits.refusal`, caps memory with swap equal to it and sets `--oom-score-adj 1000`. A path around it can run the host out of memory.
 - A VM's disk, container and `state.json` change only inside `Vm.changing()`, and the state is saved before the container starts. Otherwise two starts share a disk, or a container runs that no hub sees.
+- Files in a VM folder without a readable `state.json` are not ours: folder and state of somebody's own machine may be links, and one can lead nowhere for a while. Never delete or reuse them.
 - `Vm.running()` raises when the container runtime gives no answer. Never treat that as off: a disposable VM that is off gets deleted.
 - A machine with `Vm.external` is somebody's own computer. The hub never stops, clones or deletes it by itself, and `mayShutDown: false` makes T3 Code's `device_close` only detach from it.
 - Whatever keeps a VM busy without a `ctl/*.lock` held or touched has to run in `Vm.in_use()`, or the hub stops the VM as unused.
