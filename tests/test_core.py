@@ -497,27 +497,32 @@ def test_a_long_command_or_copy_leaves_the_machine_to_others(monkeypatch: pytest
     def status() -> dict[str, Any]:
         return {"exited": seen.is_set(), "exitcode": 0}
 
-    def write() -> dict[str, Any]:
+    def move() -> dict[str, Any]:
         seen.wait(0.1)
-        return {}
+        return {"buf-b64": "", "eof": asked.count("guest-file-read") > 40}
 
     answers = {"guest-ping": {}, "guest-exec": {"pid": 7}, "guest-exec-status": status}
-    files = {"guest-file-open": 1, "guest-file-write": write, "guest-file-close": {}}
+    files = {"guest-file-open": 1, "guest-file-write": move, "guest-file-read": move, "guest-file-close": {}}
     vm, asked = far_machine(monkeypatch, tmp_path, {**answers, **files})
     installer = tmp_path / "setup.exe"
     installer.write_bytes(b"x" * (24 << 20))
-    for work in (lambda: core.guest_exec(vm, "build", timeout=5), lambda: core.copy_in(vm, str(installer), "setup.exe")):
+    works = {
+        "guest-exec-status": lambda: core.guest_exec(vm, "build", timeout=5),
+        "guest-file-write": lambda: core.copy_in(vm, str(installer), "setup.exe"),
+        "guest-file-read": lambda: core.copy_out(vm, "setup.exe", str(tmp_path / "copy.exe")),
+    }
+    for step, work in works.items():
         seen.clear()
         asked.clear()
         working = threading.Thread(target=work)
         working.start()
-        while not {"guest-exec-status", "guest-file-write"} & set(asked):
+        while step not in asked:
             time.sleep(0.01)
         assert vm.running()
         assert working.is_alive()
         seen.set()
         working.join()
-    assert asked.index("guest-ping") < len(asked) - 1 - asked[::-1].index("guest-file-write")
+        assert asked.index("guest-ping") < len(asked) - 1 - asked[::-1].index(step)
 
 
 def test_a_vm_is_in_use_while_a_command_runs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
