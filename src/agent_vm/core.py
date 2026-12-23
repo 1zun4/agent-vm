@@ -940,6 +940,22 @@ def ssh_cmd(vm: Vm) -> list[str]:
     return ["ssh", *ssh_options(), "-p", str(vm.state["ports"]["ssh"]), "ci@127.0.0.1"]
 
 
+def ssh_output(vm: Vm, command: str, timeout: float | None) -> tuple[int, bytes]:
+    """Run a command in the guest over SSH and return its exit code and what it printed, at most 64 MiB.
+
+    @agent claude-opus-5-6
+    """
+    with subprocess.Popen([*ssh_cmd(vm), command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as ssh:
+        try:
+            head = ["head", "-c", str(GUEST_BYTES)]
+            output = subprocess.run(head, stdin=ssh.stdout, check=False, capture_output=True, timeout=timeout).stdout
+            if len(output) == GUEST_BYTES:
+                raise ConnectionError("the guest sent more than 64 MiB at once")
+            return ssh.wait(timeout), output
+        finally:
+            ssh.kill()
+
+
 def scp_cmd(vm: Vm) -> list[str]:
     """Build the SCP command prefix for a VM.
 
@@ -955,8 +971,10 @@ def guest_ready(vm: Vm) -> bool:
     @agent claude-opus-5-6
     """
     if vm.os == "macos":
+        probe = [*ssh_cmd(vm), "true"]
         try:
-            return subprocess.run([*ssh_cmd(vm), "true"], check=False, capture_output=True, timeout=15).returncode == 0
+            done = subprocess.run(probe, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            return done.returncode == 0
         except subprocess.TimeoutExpired:
             return False
     try:
@@ -1110,17 +1128,15 @@ def guest_exec(
             command = f"cd {shlex.quote(cwd)} && {command}"
         try:
             with vm.in_use():
-                done = subprocess.run([*ssh_cmd(vm), command], check=False, capture_output=True, timeout=timeout)
+                if capture:
+                    code, output = ssh_output(vm, command, timeout)
+                    return code, output.decode("utf-8", "replace")
+                shown = None if stream else subprocess.DEVNULL
+                ssh = [*ssh_cmd(vm), command]
+                return subprocess.run(ssh, check=False, stdout=shown, stderr=shown, timeout=timeout).returncode
         except subprocess.TimeoutExpired:
             print(f"agent-vm: timed out after {timeout} s", file=sys.stderr)
             return (124, "") if capture else 124
-        if capture:
-            combined = done.stdout + done.stderr
-            return done.returncode, combined.decode("utf-8", "replace")
-        if stream:
-            sys.stdout.buffer.write(done.stdout)
-            sys.stderr.buffer.write(done.stderr)
-        return done.returncode
 
     path, args = guest_command(vm, command, detach=detach, user=user, cwd=cwd)
     with qga(vm) as ch:
@@ -1168,7 +1184,7 @@ def desktop_exec(
             command = f"cd {shlex.quote(cwd)} && {command}"
         if detach:
             command = f"nohup sh -c {shlex.quote(command)} >/dev/null 2>&1 &"
-        return guest_exec(vm, command, timeout=timeout, capture=capture)
+        return guest_exec(vm, command, timeout=timeout, stream=not detach, capture=capture)
 
     if vm.os != "windows":
         if detach:
@@ -1466,8 +1482,9 @@ def power_off(vm: Vm, hurry: Callable[[], bool] = lambda: False) -> None:
             agent = qga(vm, timeout=5, patience=2)
             agent.sock.sendall(b'{"execute": "guest-shutdown"}\n')
     if agent is None and not hurry():
+        ask = [*ssh_cmd(vm), OS_SPECS[vm.os]["off"]]
         with contextlib.suppress(subprocess.TimeoutExpired):
-            subprocess.run([*ssh_cmd(vm), OS_SPECS[vm.os]["off"]], check=False, capture_output=True, timeout=15)
+            subprocess.run(ask, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
         run_runtime("kill", "--signal", "TERM", vm.container, capture_output=True)
     try:
         deadline = time.monotonic() + 120

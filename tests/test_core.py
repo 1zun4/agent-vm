@@ -730,6 +730,28 @@ def test_a_guest_cannot_fill_the_memory_of_this_process(monkeypatch: pytest.Monk
     assert core.read_guest(mock.Mock(), "/dev/zero") == b"y" * 5000
 
 
+def test_a_mac_cannot_fill_the_memory_of_this_process(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """Verify what a command prints over SSH is returned up to the limit, shown as it comes, or dropped.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
+    monkeypatch.setattr(core, "GUEST_BYTES", 5000)
+    monkeypatch.setattr(core, "ssh_cmd", lambda vm: ["sh", "-c"])
+    vm = core.Vm("mac")
+    vm.state = {"os": "macos"}
+    assert core.guest_exec(vm, "echo out; echo err >&2; exit 3", capture=True) == (3, "out\nerr\n")
+    assert core.guest_exec(vm, "exec sleep 9", timeout=0.2, capture=True) == (124, "")
+    with pytest.raises(ConnectionError, match="the guest sent more than"):
+        core.guest_exec(vm, "yes", capture=True)
+    assert core.guest_exec(vm, "echo shown") == 0
+    assert core.guest_exec(vm, "echo dropped; exit 4", stream=False) == 4
+    assert capfd.readouterr().out == "shown\n"
+    assert core.guest_ready(vm)
+
+
 def test_a_folder_is_packed_next_to_the_vm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Verify copying a folder in does not fill /tmp, which is memory on many desktops.
 
