@@ -373,7 +373,8 @@ icacls $dir /inheritance:r /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F
 [IO.File]::WriteAllText("$dir\ready", "")
 $used = Get-Date
 while (((Get-Date) - $used).TotalMinutes -lt 10) {
-    $request = Get-ChildItem "$dir\req-*" -ErrorAction SilentlyContinue | Select-Object -First 1
+    $request = Get-ChildItem "$dir\req-*" -ErrorAction SilentlyContinue |
+        Where-Object LastWriteTime -gt (Get-Date).AddMinutes(-1) | Select-Object -First 1
     if ($request) {
         $id = $request.Name.Substring(4)
         try { $claimed = [IO.File]::Open($request.FullName, 'Open', 'Read', 'Delete') } catch { Start-Sleep -Milliseconds 25; continue }
@@ -903,8 +904,9 @@ def is_interactive_element(el: dict[str, Any]) -> bool:
 def _windows_rpc(vm: Vm, payload: dict[str, Any]) -> dict[str, Any]:
     """Send a JSON RPC request to the resident Windows UIA v2 helper, launching it lazily.
 
-    The request is written once, however long the pickup takes: a repeated one would type or click twice. The folder is
-    named after the helper's code, so a helper left running by another version is never asked.
+    The request is written once, however long the pickup takes: a repeated one would type or click twice. The helper leaves
+    one alone after a minute, when nobody waits for that click any more. The folder is named after the helper's code, so
+    a helper left running by another version is never asked.
 
     @agent gemini-4-neon
     @agent claude-opus-5-6

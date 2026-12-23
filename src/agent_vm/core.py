@@ -795,9 +795,13 @@ class Channel:
         try:
             self.sock.close()
         finally:
-            if self.lock is not None:
-                self.lock.close()
-                self.lock = None
+            self.release()
+
+    def release(self) -> None:
+        """Let the next one have the channel, who puts a lock of its own here as soon as this one is closed."""
+        lock, self.lock = self.lock, None
+        if lock is not None:
+            lock.close()
 
     def __enter__(self) -> Self:
         return self
@@ -825,9 +829,7 @@ class SshChannel(Channel):
         if kind is not None and not issubclass(kind, RuntimeError):
             REMOTE_CHANNELS.pop(self.name, None)
             self.sock.close()
-        if self.lock is not None:
-            self.lock.close()
-            self.lock = None
+        self.release()
 
 
 def ssh_agent(vm: Vm, timeout: float) -> SshChannel:

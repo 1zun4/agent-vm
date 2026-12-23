@@ -419,6 +419,19 @@ def test_ssh_vm_speaks_the_guest_agent_protocol(monkeypatch: pytest.MonkeyPatch,
     assert run_dir.exists()
 
 
+def test_a_shared_channel_has_one_user_at_a_time() -> None:
+    """Verify the next thread keeps its lock when it gets the channel at the very moment the last one lets go.
+
+    @agent claude-opus-5-6
+    """
+    channel = core.SshChannel.__new__(core.SshChannel)
+    following = mock.Mock()
+    channel.lock = mock.Mock(close=lambda: setattr(channel, "lock", following))
+    channel.__exit__(None)
+    assert channel.lock is following
+    following.close.assert_not_called()
+
+
 def test_guest_input_events_for_ssh_vms(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify QMP pointer and key calls become one guest helper request.
 
