@@ -848,7 +848,7 @@ class SshChannel(Channel):
     piece = 1 << 18
 
     def __init__(self, vm: Vm):
-        super().__init__(remote.connect(str(vm.ssh)))
+        super().__init__(remote.connect(str(vm.ssh), vm.socket("ssh")))
         self.name = vm.name
         self.path = vm.dir / "ctl" / "qga.lock"
         self.sock.settimeout(20)

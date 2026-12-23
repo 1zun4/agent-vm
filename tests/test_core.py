@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import fcntl
 import json
+import os
 import socket
 import subprocess
 import threading
@@ -376,7 +377,7 @@ def far_machine(monkeypatch: pytest.MonkeyPatch, home: Path, answers: dict[str, 
     """
     asked: list[str] = []
 
-    def fake_connect(target: str) -> socket.socket:
+    def fake_connect(target: str, control: Path) -> socket.socket:
         asked.append(f"connected to {target}")
         ours, theirs = socket.socketpair()
 
@@ -421,6 +422,21 @@ def test_ssh_vm_speaks_the_guest_agent_protocol(monkeypatch: pytest.MonkeyPatch,
             blocked()
     core.sweep_stopped()
     assert vm.dir.exists()
+
+
+def test_a_machine_is_reached_over_one_connection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify the relay is copied and started through the same shared connection, which Windows' SSH server needs.
+
+    @agent claude-opus-5-6
+    """
+    for name in ("scp", "ssh"):
+        (tmp_path / name).write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{tmp_path}/{name}.args"\necho \'{{"return":{{}}}}\'\n')
+        (tmp_path / name).chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    with core.Channel(core.remote.connect("Ada@far", tmp_path / "ssh.sock")) as channel:
+        assert channel.read() == {"return": {}}
+    options = [(tmp_path / f"{name}.args").read_text().splitlines() for name in ("scp", "ssh")]
+    assert all(f'ControlPath="{tmp_path}/ssh.sock"' in args and "ControlMaster=auto" in args for args in options)
 
 
 def test_a_long_command_or_copy_leaves_the_machine_to_others(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
