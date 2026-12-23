@@ -1248,7 +1248,8 @@ def test_a_machine_that_gives_no_answer_does_not_hold_up_the_list(monkeypatch: p
     (folder / "state.json").write_text(json.dumps({"os": "windows", "ssh": "Sam@far", "user": "Sam"}))
     looks: list[str] = []
     answers = threading.Event()
-    monkeypatch.setattr(core, "guest_ready", lambda vm: looks.append(vm.name) or answers.wait(9))
+    off = False
+    monkeypatch.setattr(core, "guest_ready", lambda vm: looks.append(vm.name) or answers.wait(9) and not off)
     monkeypatch.setattr(hub, "LOOK_SECONDS", 0.3)
     assert live.booted() == ["linux-1"]
     assert live.booted() == ["linux-1"] and looks == ["far"]
@@ -1257,6 +1258,12 @@ def test_a_machine_that_gives_no_answer_does_not_hold_up_the_list(monkeypatch: p
     answers.clear()
     assert live.booted() == ["far", "linux-1"]
     monkeypatch.setitem(hub.ANSWERED, "far", time.monotonic() - 61)
+    assert live.booted() == ["linux-1"]
+    answers.set()
+    wait_until(lambda: live.booted() == ["far", "linux-1"])
+    off = True
+    assert live.booted() == ["linux-1"]
+    answers.clear()
     assert live.booted() == ["linux-1"]
     answers.set()
 

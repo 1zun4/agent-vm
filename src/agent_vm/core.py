@@ -426,7 +426,7 @@ class Vm:
             self.state = dict(json.loads((self.dir / "state.json").read_text()))
         except FileNotFoundError:
             pass
-        except ValueError as error:
+        except (ValueError, TypeError) as error:
             raise ValueError(f"{self.dir / 'state.json'}: {error}") from None
 
     @property
@@ -1484,14 +1484,14 @@ def up_vm(
     @agent claude-opus-5-6
     """
     vm = Vm(name)
-    if vm.running():
-        die(f"{name} is already running; inspect with `agent-vm view {name}`")
     if vm.ssh:
         try:
-            with qga(vm):
-                return vm
+            with qga(vm) as ch:
+                ch.call("guest-ping")
         except (OSError, RuntimeError, ValueError) as error:
             die(f"{name} does not answer; if it is off, start it on its own host. {error}")
+    if vm.ssh or vm.running():
+        die(f"{name} is already running; inspect with `agent-vm view {name}`")
     if vm.unit:
         if fresh or from_snapshot:
             die(f"{name} is run by {vm.unit} and keeps its own disk")

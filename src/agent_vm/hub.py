@@ -102,8 +102,8 @@ def on(found: Iterable[core.Vm]) -> set[str]:
     """
 
     def look(vm: core.Vm) -> bool:
-        if runs := vm.running():
-            ANSWERED[vm.name] = time.monotonic()
+        runs = vm.running()
+        ANSWERED[vm.name] = time.monotonic() if runs else -math.inf
         return runs
 
     pool, checks, names = ThreadPoolExecutor(), [], set()
