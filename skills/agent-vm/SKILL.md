@@ -111,13 +111,13 @@ Use the `agent-vm` MCP tools (`vm_up`, `vm_windows`, `vm_focus_window`, `vm_ui`,
 
 `agent-vm hub` (token of 32+ characters in `AGENT_VM_HUB_TOKEN`, `127.0.0.1:4717`) lets T3 Code list, start, watch and stop VMs. Start VMs with T3 Code's `device_open` there, so the user can watch, and drive them with these tools by the device id it returns.
 
-While a hub runs it stops disposable VMs: the newest first when the host runs low on memory, any after 30 minutes without a viewer or command, all after 8 hours. A VM that is gone was stopped for one of these; start a new one. Use `keep=True` for state that must survive.
+While a hub runs it stops disposable VMs: the newest first when the host runs low on memory, any after 30 minutes without a viewer, a command or a connection to its ports, all after 8 hours. A VM that is gone was stopped for one of these; start a new one. Use `keep=True` for state that must survive: such a VM only shuts down, after 2 hours without use or when the host runs low and no disposable VM is left to stop. A job started with `detach=True` does not count as use, so look in on it.
 
 ## Persistent and Remote Windows Machines
 
 `runs/<name>/state.json` can also name a machine `agent-vm` did not create. It keeps its own disk: never cloned, snapshotted, or deleted.
 
-- **Local QEMU run by a systemd user unit:** `{"os": "windows", "unit": "desk.service", "user": "Ada"}`. The unit serves QMP and the guest agent on `runs/<name>/ctl/qmp.sock` and `qga.sock`. `vm_up` / `vm_down` start and stop the unit.
+- **Local QEMU run by a systemd user unit:** `{"os": "windows", "unit": "desk.service", "user": "Ada"}`. The unit serves QMP and the guest agent on `runs/<name>/ctl/qmp.sock` and `qga.sock`. `vm_up` / `vm_down` start and stop the unit. A start needs `ram`, such as `"16G"`, and is refused like any other VM's when the host has no memory for it.
 - **Windows on another host:** `{"os": "windows", "ssh": "Ada@desk", "user": "Ada"}`. Needs OpenSSH with key login for an administrator who is signed in to the desktop. `vm_up` / `vm_down` are refused; start it where it runs.
 - `user` replaces `ci` in `$env:CI_HOME` and for `desktop=True`. Screenshots are taken inside Windows and show the primary monitor; the secure desktop (UAC, lock screen) is not visible.
 

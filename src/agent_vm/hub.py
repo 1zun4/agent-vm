@@ -9,8 +9,8 @@ import io
 import itertools
 import json
 import logging
+import math
 import os
-import shutil
 import struct
 import threading
 import time
@@ -64,8 +64,8 @@ STOPPED: dict[str, str] = {}
 STOPPING: set[str] = set()
 
 
-def vms() -> list[core.Vm]:
-    """Return the VMs a hub shows: not a build, and not a machine that runs without a container.
+def vms(builds: bool = False) -> list[core.Vm]:
+    """Return the VMs a hub shows: not a machine that runs without a container, and a build only when asked for.
 
     @agent claude-opus-5-6
     """
@@ -73,7 +73,7 @@ def vms() -> list[core.Vm]:
     for path in sorted(core.runs_dir().glob("*/state.json")):
         with contextlib.suppress(OSError, ValueError):
             vm = core.Vm(path.parent.name)
-            if vm.state and not vm.external and not vm.name.startswith("build-"):
+            if vm.state and not vm.external and (builds or not vm.name.startswith("build-")):
                 found.append(vm)
     return found
 
@@ -103,9 +103,9 @@ def guide(vm: core.Vm) -> str:
     @agent claude-opus-5-6
     """
     end = (
-        "That deletes the VM and its disk. Without a viewer or a command it stops by itself after 30 minutes."
+        "That deletes the VM and its disk. Without a viewer or a command it does so by itself after 30 minutes."
         if vm.disposable
-        else "That shuts the VM down and keeps its disk."
+        else "That shuts the VM down and keeps its disk. Without a viewer or a command it does so by itself after 2 hours."
     )
     return f"""\
 This is a virtual PC: agent-vm drives it, not agent-device.
@@ -191,7 +191,7 @@ def boot(device_id: str) -> str:
     core.sweep_stopped()
     for number in itertools.count(1):
         name = f"{SHORT_NAMES[os_name]}-{number}"
-        if name in STOPPED:
+        if name in STOPPED or core.Vm(name).inspect() is not None:
             continue
         with contextlib.suppress(FileExistsError):
             (core.runs_dir() / name).mkdir(parents=True)
@@ -199,15 +199,15 @@ def boot(device_id: str) -> str:
     try:
         wait_painted(core.up_vm(name, wait=2.5, **source))
     except BaseException:
-        if not core.Vm(name).state:
-            shutil.rmtree(core.runs_dir() / name, ignore_errors=True)
+        with contextlib.suppress(RuntimeError):
+            core.discard(name)
         if name in STOPPED:
             core.die(f"{name} {STOPPED[name]}")
         raise
     return name
 
 
-def stop(name: str, reason: str) -> None:
+def stop(name: str, reason: str, hurry: Callable[[], bool] = lambda: False) -> None:
     """Stop a VM and tell its viewers why.
 
     `STOPPED` keeps the reason for viewers that come back later, and the name from going to another VM.
@@ -217,7 +217,7 @@ def stop(name: str, reason: str) -> None:
     STOPPING.add(name)
     STOPPED[name] = reason
     try:
-        core.down_vm(name)
+        core.down_vm(name, keep=not core.Vm(name).disposable, hurry=hurry)
     except BaseException:
         STOPPED.pop(name, None)
         raise
@@ -225,30 +225,70 @@ def stop(name: str, reason: str) -> None:
         STOPPING.discard(name)
 
 
-def stop_due() -> None:
-    """Stop the disposable VMs the host has no memory for, and those that are unused or too old.
+class Guard:
+    """Stops the VMs the host has no memory for, and those that are unused or too old.
 
     @agent claude-opus-5-6
     """
-    running = [vm for vm in vms() if vm.disposable and runs(vm)]
-    disposable = [limits.Disposable(vm.name, vm.started, vm.last_used(), vm.state.get("ttl") or 8) for vm in running]
-    for name, reason in limits.due(disposable, *core.host_memory(), time.time()).items():
-        LOG.warning("%s %s", name, reason)
-        stop(name, reason)
 
+    def __init__(self) -> None:
+        self.since = time.time()
+        self.suspended = core.suspended()
+        self.available = 0
+        self.stuck: set[str] = set()
 
-def guard() -> None:
-    """Look at the host's free memory every 3 seconds and at the VMs' age every minute, for as long as the hub runs.
+    def run(self) -> None:
+        """Look at the host's free memory twice a second and at the VMs' age every minute."""
+        for tick in itertools.count():
+            try:
+                self.look(everything=tick % 120 == 0)
+            except (Exception, SystemExit):
+                LOG.exception("could not check the VMs")
+            time.sleep(0.5)
 
-    @agent claude-opus-5-6
-    """
-    for tick in itertools.count():
-        try:
-            if tick % 20 == 0 or limits.low_memory(*core.host_memory()):
-                stop_due()
-        except (Exception, SystemExit):
-            LOG.exception("could not check the VMs")
-        time.sleep(3)
+    def look(self, everything: bool = False) -> None:
+        """Stop what is due while memory runs low, and also what is over its time when `everything` counts.
+
+        A VM that does not answer or stop is left out until `everything` counts again, so the others get their turn.
+        """
+        available, total = core.host_memory()
+        low = limits.low_memory(available, total, falling=max(0, self.available - available))
+        self.available = available
+        if everything:
+            self.stuck.clear()
+        if not (low or everything):
+            return
+        for name, reason in limits.due(self.running(), low).items():
+            LOG.warning("%s %s", name, reason)
+            try:
+                stop(name, reason, hurry=lambda: limits.out_of_memory(*core.host_memory()))
+            except (Exception, SystemExit):
+                LOG.exception("%s does not stop", name)
+                self.stuck.add(name)
+
+    def running(self) -> list[limits.Running]:
+        """Measure every VM that runs."""
+        if core.suspended() - self.suspended > 1:
+            self.since, self.suspended = time.time(), core.suspended()
+        found = []
+        for vm in vms(builds=True):
+            try:
+                if vm.name not in self.stuck and runs(vm):
+                    found.append(self.measure(vm))
+            except (OSError, RuntimeError):
+                LOG.exception("%s does not answer", vm.name)
+                self.stuck.add(vm.name)
+        return found
+
+    def measure(self, vm: core.Vm) -> limits.Running:
+        """Say how long a VM runs and was unused, which starts over with the hub and when the host wakes up.
+
+        A build works without anybody using it, so only its age counts.
+        """
+        build = vm.name.startswith("build-")
+        hours = min(vm.state.get("ttl") or 8, 8) if vm.disposable or build else math.inf
+        unused = 0 if build else time.time() - max(vm.last_used(), self.since)
+        return limits.Running(vm.name, vm.age(), unused, hours, kept=not vm.disposable)
 
 
 class Hand:
@@ -355,9 +395,12 @@ def watchable(name: str) -> core.Vm:
     @agent claude-opus-5-6
     """
     vm = listed_vm(name)
-    if vm is None or not runs(vm):
-        raise LookupError(STOPPED.get(name, f"{name} is not running"))
-    return vm
+    try:
+        if vm is not None and runs(vm):
+            return vm
+    except RuntimeError as error:
+        raise LookupError(str(error)) from None
+    raise LookupError(STOPPED.get(name, f"{name} is not running"))
 
 
 def envelope(tag: int, payload: bytes = b"") -> bytes:
@@ -517,12 +560,15 @@ async def answer(call: Callable[[], Any], seconds: float, unfinished: dict[str, 
         return JSONResponse({"ok": False, "error": str(error)})
 
 
-async def list_devices(_: Request) -> JSONResponse:
-    """Answer with every image and VM.
+async def list_devices(_: Request) -> Response:
+    """Answer with every image and VM. While the container runtime is silent that is an error, not a list without VMs.
 
     @agent claude-opus-5-6
     """
-    return JSONResponse({"simulators": await asyncio.to_thread(devices), "emulators": []})
+    try:
+        return JSONResponse({"simulators": await asyncio.to_thread(devices), "emulators": []})
+    except RuntimeError as error:
+        return PlainTextResponse(str(error), 503)
 
 
 async def boot_device(request: Request) -> JSONResponse:
@@ -630,5 +676,5 @@ def serve(host: str, port: int) -> None:
     token = os.environ.get("AGENT_VM_HUB_TOKEN", "")
     if len(token) < 32:
         core.die("set AGENT_VM_HUB_TOKEN to at least 32 characters")
-    threading.Thread(target=guard, daemon=True).start()
+    threading.Thread(target=Guard().run, daemon=True).start()
     uvicorn.run(application(token), host=host, port=port, access_log=False, timeout_graceful_shutdown=2)

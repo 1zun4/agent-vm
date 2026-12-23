@@ -6,7 +6,9 @@ import base64
 import contextlib
 import fcntl
 import json
+import math
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -15,9 +17,9 @@ import sys
 import tarfile
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, Self
+from typing import IO, Any, Self
 
 from . import limits, remote
 
@@ -35,6 +37,7 @@ OS_SPECS: dict[str, dict[str, Any]] = {
         "ram": "8G",
         "cpus": "4",
         "disk": "64G",
+        "off": "shutdown /s /f /t 0",
     },
     "linux": {
         "image": "docker.io/qemux/qemu",
@@ -43,6 +46,7 @@ OS_SPECS: dict[str, dict[str, Any]] = {
         "ram": "8G",
         "cpus": "4",
         "disk": "40G",
+        "off": "sudo poweroff",
     },
     "macos": {
         "image": "docker.io/dockurr/macos",
@@ -51,6 +55,7 @@ OS_SPECS: dict[str, dict[str, Any]] = {
         "ram": "8G",
         "cpus": "4",
         "disk": "64G",
+        "off": "echo cici | sudo -S shutdown -h now",
     },
 }
 
@@ -100,6 +105,10 @@ write_files:
       GTK_A11Y=atspi
       NO_AT_BRIDGE=0
       WEBKIT_A11Y_ENABLE=1
+  - path: /etc/systemd/system.conf.d/90-ci.conf
+    content: |
+      [Manager]
+      DefaultTimeoutStopSec=15s
   - path: /etc/lightdm/lightdm.conf.d/50-ci.conf
     content: |
       [Seat:*]
@@ -236,11 +245,15 @@ def uses_gpu(os_name: str, gpu: bool | None) -> bool:
 
 
 def run_runtime(*args: str, check: bool = False, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
-    """Execute a container runtime command.
+    """Execute a container runtime command. One that outlasts its `timeout` raises RuntimeError.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
-    return subprocess.run([runtime_bin(), *args], check=check, **kwargs)
+    try:
+        return subprocess.run([runtime_bin(), *args], check=check, **kwargs)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"{Path(runtime_bin()).name} does not answer") from None
 
 
 def systemctl(*args: str) -> subprocess.CompletedProcess[str]:
@@ -280,26 +293,48 @@ def nocow_dir(path: Path) -> Path:
     return path
 
 
+def ensure_disk(path: Path, needed: int = 0) -> None:
+    """Exit when `needed` bytes below `path` would leave a VM no room to write.
+
+    @agent claude-opus-5-6
+    """
+    refusal = limits.disk_refusal(needed, shutil.disk_usage(path).free)
+    if refusal:
+        die(refusal)
+
+
 def clone_dir(src: Path, dst: Path) -> bool:
     """Clone a VM storage directory using instant CoW reflinks when supported, falling back to sparse copy.
 
+    `dst` appears once it is complete, so a copy that fails never leaves half a disk under its name.
     Returns True if reflink CoW was used, False if a fallback copy was performed.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
-    shutil.rmtree(dst, ignore_errors=True)
+    part = dst.with_name(dst.name + ".part")
+    shutil.rmtree(part, ignore_errors=True)
     dst.parent.mkdir(parents=True, exist_ok=True)
+    ensure_disk(dst.parent)
     fast = subprocess.run(
-        ["cp", "-a", "--reflink=always", str(src), str(dst)],
+        ["cp", "-a", "--reflink=always", str(src), str(part)],
         check=False,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    if fast.returncode == 0:
-        return True
-    shutil.rmtree(dst, ignore_errors=True)
-    subprocess.run(["cp", "-a", "--reflink=auto", "--sparse=always", str(src), str(dst)], check=True)
-    return False
+    try:
+        if fast.returncode != 0:
+            shutil.rmtree(part, ignore_errors=True)
+            ensure_disk(dst.parent, sum(path.stat().st_blocks * 512 for path in src.rglob("*")))
+            copy = ["cp", "-a", "--reflink=auto", "--sparse=always", str(src), str(part)]
+            copied = subprocess.run(copy, check=False, capture_output=True, text=True)
+            if copied.returncode != 0:
+                die(f"copying the disk failed: {copied.stderr.strip()}")
+        shutil.rmtree(dst, ignore_errors=True)
+        part.rename(dst)
+    finally:
+        shutil.rmtree(part, ignore_errors=True)
+    return fast.returncode == 0
 
 
 def ssh_key() -> Path:
@@ -341,6 +376,32 @@ def path_segment(name: str) -> str:
     return name
 
 
+def take_lock(path: Path, patience: float) -> IO[str]:
+    """Open a lock file and hold it alone until it is closed, or raise TimeoutError after `patience` seconds.
+
+    @agent claude-opus-5-6
+    """
+    deadline = time.monotonic() + patience
+    while True:
+        lock = path.open("w")
+        with contextlib.suppress(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if patience == math.inf else fcntl.LOCK_NB))
+            if os.fstat(lock.fileno()).st_nlink:
+                return lock
+        lock.close()
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"{path} is held")
+        time.sleep(0.05)
+
+
+def suspended() -> int:
+    """Return how many seconds this host has slept since it booted.
+
+    @agent claude-opus-5-6
+    """
+    return round(time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic())
+
+
 class Vm:
     """Represents a named VM instance and its on-disk runtime state.
 
@@ -355,8 +416,9 @@ class Vm:
         self.name = name
         self.dir = runs_dir() / path_segment(name)
         self.container = f"vm-{name}"
-        state_path = self.dir / "state.json"
-        self.state: dict[str, Any] = json.loads(state_path.read_text()) if state_path.exists() else {}
+        self.state: dict[str, Any] = {}
+        with contextlib.suppress(FileNotFoundError):
+            self.state = json.loads((self.dir / "state.json").read_text())
 
     @property
     def os(self) -> str:
@@ -398,10 +460,15 @@ class Vm:
         """When the container was last started, which is when its state was saved."""
         return (self.dir / "state.json").stat().st_mtime
 
+    def age(self) -> float:
+        """How many seconds the container has run, without those its host slept."""
+        now = suspended()
+        return time.time() - self.started - (now - self.state.get("suspended", now))
+
     @contextlib.contextmanager
     def in_use(self) -> Iterator[None]:
-        """Keep the hub from stopping the VM as unused meanwhile and start its 30 minutes over at the end."""
-        (self.dir / "ctl").mkdir(exist_ok=True)
+        """Keep the hub from stopping the VM as unused meanwhile and start its time over at the end."""
+        (self.dir / "ctl").mkdir(parents=True, exist_ok=True)
         with (self.dir / "ctl" / "used.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_SH)
             try:
@@ -409,15 +476,45 @@ class Vm:
             finally:
                 os.utime(lock.fileno())
 
+    @contextlib.contextmanager
+    def changing(self) -> Iterator[None]:
+        """Have the VM's disk and container alone while it is started, stopped, saved, restored or deleted.
+
+        A folder without a state is no VM, so what a failed start left there goes away.
+        """
+        (self.dir / "ctl").mkdir(parents=True, exist_ok=True)
+        try:
+            lock = take_lock(self.dir / "ctl" / "disk.lock", patience=1)
+        except (TimeoutError, FileNotFoundError):
+            die(f"{self.name} is being started, stopped, saved or restored; try again in a moment")
+        with lock:
+            try:
+                yield
+            finally:
+                if not (self.dir / "state.json").exists():
+                    self.delete()
+
+    def delete(self) -> None:
+        """Delete the VM's files: the disk first and the lock last, so nobody ever finds or starts half a VM."""
+        with contextlib.suppress(OSError):
+            for path in sorted(self.dir.iterdir(), key=lambda path: (path.name == "ctl", path.name == "state.json")):
+                if path.is_dir():
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    path.unlink()
+            self.dir.rmdir()
+
     def busy(self) -> bool:
-        """Whether a command, a viewer or a snapshot uses the VM right now."""
+        """Whether a command, a viewer, a snapshot or somebody on one of its ports uses the VM right now."""
         for path in (self.dir / "ctl").glob("*.lock"):
             with path.open() as lock:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     return True
-        return False
+        ports = {f"0100007F:{port:04X}" for port in self.state.get("ports", {}).values()}
+        connections = (line.split() for line in Path("/proc/net/tcp").read_text().splitlines())
+        return any(state == "01" and ports & {local, remote} for _, local, remote, state, *_ in connections)
 
     def last_used(self) -> float:
         """When something last used the VM, or now while it still does."""
@@ -430,8 +527,21 @@ class Vm:
             return systemctl("is-active", self.unit).returncode == 0
         if self.ssh:
             return guest_ready(self)
-        out = run_runtime("inspect", "-f", "{{.State.Running}}", self.container, capture_output=True, text=True)
-        return out.stdout.strip() == "true"
+        return self.inspect() == (True, str(home_dir().resolve()))
+
+    def inspect(self) -> tuple[bool, str] | None:
+        """Whether the VM's container runs and which data directory it belongs to, or None when there is none.
+
+        A runtime that does not answer is an error: a VM taken for off would lose its disk.
+        """
+        about = '{{.State.Running}} {{index .Config.Labels "agent-vm-home"}}'
+        out = run_runtime("inspect", "-f", about, self.container, capture_output=True, text=True, timeout=15)
+        if out.returncode != 0:
+            if re.search("no such (object|container)", out.stderr, re.IGNORECASE):
+                return None
+            raise RuntimeError(f"{Path(runtime_bin()).name} does not answer: {out.stderr.strip()}")
+        running, _, home = out.stdout.strip().partition(" ")
+        return running == "true", home or str(home_dir().resolve())
 
     def socket(self, kind: str) -> Path:
         return self.dir / "ctl" / f"{kind}.sock"
@@ -447,6 +557,19 @@ def host_memory() -> tuple[int, int]:
     return available, total
 
 
+def unit_memory(unit: str) -> int:
+    """Return the memory in bytes a systemd user unit holds, without the file cache the kernel can take back.
+
+    @agent claude-opus-5-6
+    """
+    group = systemctl("show", unit, "--property=ControlGroup", "--value").stdout.strip()
+    try:
+        stat = dict(line.split() for line in Path(f"/sys/fs/cgroup{group}/memory.stat").read_text().splitlines())
+    except OSError:
+        return 0
+    return int(stat["anon"]) + int(stat["shmem"])
+
+
 def promised_memory() -> int:
     """Return the memory in bytes that running VMs were granted but do not use yet.
 
@@ -456,12 +579,16 @@ def promised_memory() -> int:
     def ask(*args: str) -> str:
         return run_runtime(*args, capture_output=True, text=True).stdout
 
+    promised = 0
+    for path in runs_dir().glob("*/state.json"):
+        vm = Vm(path.parent.name)
+        if vm.unit and vm.state.get("ram") and vm.running():
+            promised += max(0, limits.container_memory(vm.state["ram"], gpu=True) - unit_memory(vm.unit))
     names = ask("ps", "--filter", "label=agent-vm", "--format", "{{.Names}}").split()
     if not names:
-        return 0
+        return promised
     stats = ask("stats", "--no-stream", "--format", "{{.Name}} {{.MemUsage}}", *names)
     used = dict(line.split(maxsplit=1) for line in stats.splitlines() if line.strip())
-    promised = 0
     for container in json.loads(ask("inspect", *names) or "[]"):
         name = container["Name"].lstrip("/")
         ram = dict(entry.split("=", 1) for entry in container["Config"]["Env"] if "=" in entry).get("RAM_SIZE", "0")
@@ -476,10 +603,38 @@ def ensure_memory(name: str, ram: str, gpu: bool) -> int:
     @agent claude-opus-5-6
     """
     needed = limits.container_memory(ram, gpu)
-    refusal = limits.refusal(name, needed, *host_memory(), promised_memory())
+    promised = promised_memory()
+    refusal = limits.refusal(name, needed, *host_memory(), promised)
     if refusal:
         die(refusal)
     return needed
+
+
+@contextlib.contextmanager
+def starting() -> Iterator[None]:
+    """Let VMs start one at a time, so that every memory check sees the others.
+
+    @agent claude-opus-5-6
+    """
+    with (home_dir() / "start.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def remove_container(vm: Vm) -> None:
+    """Remove a VM's container at once, or exit when it runs on or belongs to another data directory.
+
+    @agent claude-opus-5-6
+    """
+    container = vm.inspect()
+    if container is None:
+        return
+    if container[1] != str(home_dir().resolve()):
+        die(f"the name {vm.name} is taken by a VM in {container[1]}")
+    grace = ["-t", "0"] if Path(runtime_bin()).name == "podman" else []
+    removed = run_runtime("rm", "-f", *grace, vm.container, capture_output=True, text=True, timeout=60)
+    if vm.running():
+        die(f"{vm.name} is still running: {removed.stderr.strip()}")
 
 
 def start_vm(
@@ -493,10 +648,11 @@ def start_vm(
     extra_args: list[str] | tuple[str, ...] = (),
     gpu: bool | None = None,
 ) -> None:
-    """Start the QEMU container for a VM inside the caller's process tree.
+    """Start the QEMU container for a VM inside the caller's process tree. The caller holds `Vm.changing()`.
 
     Every VM starts here, one at a time, so the memory check sees all the others. Its container can never take more
-    than that check allowed for, and the kernel kills it before anything else on the host.
+    than that check allowed for, and the kernel kills it before anything else on the host. Its state is saved first: a
+    container without one would run on unseen when its starter dies.
 
     @agent gemini-4-neon
     @agent claude-opus-5-6
@@ -511,6 +667,7 @@ def start_vm(
         "CPU_CORES": cpus,
         "DISK_SIZE": disk,
         "QMP": "/ctl/qmp.sock",
+        "TIMEOUT": "115",
         **(extra_env or {}),
     }
     if image_os == "macos":
@@ -538,6 +695,8 @@ def start_vm(
         "1000",
         "--label",
         f"agent-vm={vm.name}",
+        "--label",
+        f"agent-vm-home={home_dir().resolve()}",
         "-v",
         f"{vm.dir / 'storage'}:/storage",
         "-v",
@@ -557,19 +716,23 @@ def start_vm(
         options += ["-p", f"127.0.0.1:{port}:{spec['ports'][kind]}"]
         if kind == "rdp":
             options += ["-p", f"127.0.0.1:{port}:{spec['ports'][kind]}/udp"]
-    with (home_dir() / "start.lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    size = {"ram": ram, "cpus": cpus, "disk": disk, "gpu": use_gpu, "ttl": ttl}
+    with starting():
         if vm.running():
             die(f"{vm.name} is already running; inspect with `agent-vm view {vm.name}`")
         cap = str(ensure_memory(vm.name, ram, use_gpu))
         options += ["--memory", cap, "--memory-swap", cap, *extra_args, spec["image"]]
-        run_runtime("rm", "-f", vm.container, capture_output=True)
+        remove_container(vm)
+        vm.state.update({"os": image_os, "ports": ports, **size, "suspended": suspended()})
+        vm.save()
         started = run_runtime(*options, capture_output=True, text=True)
         if started.returncode != 0:
             detail = started.stderr.strip() or started.stdout.strip()
             die(f"starting {vm.container} failed: {detail}")
-        vm.state.update({"os": image_os, "ports": ports, "ram": ram, "cpus": cpus, "disk": disk, "gpu": use_gpu, "ttl": ttl})
-        vm.save()
+        promised = promised_memory()
+        if limits.refusal(vm.name, 0, *host_memory(), promised):
+            remove_container(vm)
+            die(f"not enough free memory to start {vm.name}: something else took it at the same moment")
 
 
 def connect_unix(path: Path, timeout: float = 30) -> socket.socket:
@@ -703,8 +866,8 @@ def qmp(vm: Vm, timeout: float = 30) -> Channel:
         raise
 
 
-def qga(vm: Vm, timeout: float = 30) -> Channel:
-    """Open an exclusively locked, synced QEMU Guest Agent channel to the VM.
+def qga(vm: Vm, timeout: float = 30, patience: float = math.inf) -> Channel:
+    """Open an exclusively locked, synced QEMU Guest Agent channel to the VM, or fail after `patience` seconds without it.
 
     Windows sometimes drops the first message after a reconnect, so the sync is sent again every second.
 
@@ -713,8 +876,7 @@ def qga(vm: Vm, timeout: float = 30) -> Channel:
     """
     if vm.ssh:
         return ssh_agent(vm, timeout)
-    lock = (vm.dir / "ctl" / "qga.lock").open("w")
-    fcntl.flock(lock, fcntl.LOCK_EX)
+    lock = take_lock(vm.dir / "ctl" / "qga.lock", patience)
     try:
         ch = Channel(vm.socket("qga"), timeout=timeout)
         ch.lock = lock
@@ -1179,6 +1341,19 @@ def format_view(vm: Vm) -> str:
     return "  ".join(parts)
 
 
+def discard(name: str) -> None:
+    """Delete a throwaway VM that does not run, unless something works on it right now.
+
+    @agent claude-opus-5-6
+    """
+    if not Vm(name).running():
+        with contextlib.suppress(SystemExit), Vm(name).changing():
+            vm = Vm(name)
+            if vm.disposable and not vm.running():
+                remove_container(vm)
+                vm.delete()
+
+
 def sweep_stopped() -> None:
     """Clean up stopped throwaway VM directories.
 
@@ -1186,10 +1361,8 @@ def sweep_stopped() -> None:
     @agent claude-opus-5-6
     """
     for state in runs_dir().glob("*/state.json"):
-        vm = Vm(state.parent.name)
-        if vm.disposable and not vm.running() and not vm.busy():
-            run_runtime("rm", "-f", vm.container, capture_output=True)
-            shutil.rmtree(vm.dir, ignore_errors=True)
+        if Vm(state.parent.name).disposable:
+            discard(state.parent.name)
 
 
 def up_vm(
@@ -1217,7 +1390,11 @@ def up_vm(
     if vm.unit:
         if fresh or from_snapshot:
             die(f"{name} is run by {vm.unit} and keeps its own disk")
-        started = systemctl("start", vm.unit)
+        if not vm.state.get("ram"):
+            die(f'add how much memory {vm.unit} takes to {vm.dir / "state.json"}, such as "ram": "16G"')
+        with starting():
+            ensure_memory(name, vm.state["ram"], gpu=True)
+            started = systemctl("start", vm.unit)
         if started.returncode != 0:
             die(f"starting {vm.unit} failed: {started.stderr.strip()}")
         wait_ready(vm, wait)
@@ -1248,29 +1425,61 @@ def up_vm(
     keep_flag = keep or vm.state.get("keep", False)
     ram = ram or meta["ram"]
     ensure_memory(name, ram, uses_gpu(os_name, gpu))
-    if not (vm.dir / "storage").exists() or not keep_flag or fresh or from_snapshot:
+    with vm.changing():
+        if vm.running():
+            die(f"{name} is already running; inspect with `agent-vm view {name}`")
         nocow_dir(vm.dir)
-        clone_dir(source_dir, vm.dir / "storage")
-    vm.state["keep"] = keep_flag
-    if from_snapshot:
-        vm.state["from_snapshot"] = from_snapshot
-    start_vm(
-        vm,
-        os_name,
-        ram,
-        cpus or meta["cpus"],
-        meta["disk"],
-        None if keep_flag else ttl,
-        gpu=gpu,
-    )
+        vm.state.update({"os": os_name, "keep": keep_flag})
+        if from_snapshot:
+            vm.state["from_snapshot"] = from_snapshot
+        vm.save()
+        if not (vm.dir / "storage").exists() or not keep_flag or fresh or from_snapshot:
+            clone_dir(source_dir, vm.dir / "storage")
+        start_vm(
+            vm,
+            os_name,
+            ram,
+            cpus or meta["cpus"],
+            meta["disk"],
+            None if keep_flag else ttl,
+            gpu=gpu,
+        )
     wait_ready(vm, wait)
     return vm
 
 
-def down_vm(name: str, keep: bool = False) -> None:
-    """Stop a VM and delete its disk unless it was marked persistent.
+def power_off(vm: Vm, hurry: Callable[[], bool] = lambda: False) -> None:
+    """Shut a VM's guest down, or give up after two minutes or as soon as there is a `hurry`.
 
-    Throwaway VMs stop immediately since their disk is discarded; kept VMs get a graceful shutdown.
+    The guest is asked from inside, because a Linux desktop answers the power button with a question nobody clicks: by
+    its agent, or over SSH where it has none or a long command occupies it. The button comes last.
+
+    @agent claude-opus-5-6
+    """
+    if not vm.running():
+        return
+    agent = None
+    if vm.os != "macos":
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            agent = qga(vm, timeout=5, patience=2)
+            agent.sock.sendall(b'{"execute": "guest-shutdown"}\n')
+    if agent is None and not hurry():
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            subprocess.run([*ssh_cmd(vm), OS_SPECS[vm.os]["off"]], check=False, capture_output=True, timeout=15)
+        run_runtime("kill", "--signal", "TERM", vm.container, capture_output=True)
+    try:
+        deadline = time.monotonic() + 120
+        while vm.running() and time.monotonic() < deadline and not hurry():
+            time.sleep(0.5)
+    finally:
+        if agent is not None:
+            agent.close()
+
+
+def down_vm(name: str, keep: bool = False, hurry: Callable[[], bool] = lambda: False) -> None:
+    """Stop a VM and delete its disk unless it was marked persistent, which `keep` does.
+
+    Throwaway VMs stop immediately since their disk is discarded; kept VMs get a graceful shutdown unless in a `hurry`.
 
     @agent gemini-4-neon
     @agent claude-opus-5-6
@@ -1281,19 +1490,22 @@ def down_vm(name: str, keep: bool = False) -> None:
     if vm.unit:
         systemctl("stop", vm.unit)
         return
-    persist = keep or bool(vm.state.get("keep"))
-    if persist:
-        run_runtime("stop", "-t", "120", vm.container, capture_output=True)
-    grace = ["-t", "2"] if Path(runtime_bin()).name == "podman" else []
-    removed = run_runtime("rm", "-f", *grace, vm.container, capture_output=True, text=True)
-    if vm.running():
-        die(f"{name} is still running: {removed.stderr.strip()}")
-    if not persist:
-        shutil.rmtree(vm.dir, ignore_errors=True)
+    with vm.changing():
+        if vm.state and (keep or vm.state.get("keep")):
+            if not vm.state.get("keep"):
+                vm.state["keep"] = True
+                vm.save()
+            power_off(vm, hurry)
+            remove_container(vm)
+        else:
+            remove_container(vm)
+            vm.delete()
 
 
 def snapshot_save(name: str, tag: str, restart: bool = True, wait: float = 15.0) -> Path:
     """Save a copy-on-write disk checkpoint of a VM for fast multi-case test resets.
+
+    The VM is marked as kept while it is off, so it survives when this is interrupted or it does not start again.
 
     @agent gemini-4-neon
     @agent claude-opus-5-6
@@ -1301,39 +1513,48 @@ def snapshot_save(name: str, tag: str, restart: bool = True, wait: float = 15.0)
     vm = Vm(name)
     if not vm.state or not (vm.dir / "storage").exists():
         die(f"no VM disk found for {name}")
-    with vm.in_use():
+    kept = vm.state.get("keep", False)
+    target = snapshots_dir() / path_segment(tag)
+    part = target.with_name(f"{tag}.part")
+    with vm.in_use(), vm.changing():
         was_running = vm.running()
         if was_running:
-            run_runtime("stop", "-t", "120", vm.container, capture_output=True)
-            run_runtime("rm", "-f", vm.container, capture_output=True)
-
-        target = snapshots_dir() / path_segment(tag)
-        nocow_dir(target.parent)
-        shutil.rmtree(target, ignore_errors=True)
-        target.mkdir(parents=True, exist_ok=True)
-        clone_dir(vm.dir / "storage", target / "storage")
-        meta = {
-            "tag": tag,
-            "os": vm.os,
-            "ram": vm.state["ram"],
-            "cpus": vm.state["cpus"],
-            "disk": vm.state["disk"],
-            "source": name,
-            "created": time.strftime("%Y-%m-%d %H:%M"),
-        }
-        (target / "snapshot.json").write_text(json.dumps(meta, indent=2))
-
-        if was_running and restart:
-            start_vm(
-                vm,
-                vm.os,
-                vm.state["ram"],
-                vm.state["cpus"],
-                vm.state["disk"],
-                None if vm.state.get("keep") else 8.0,
-                gpu=vm.state.get("gpu"),
-            )
-            wait_ready(vm, wait)
+            vm.state["keep"] = True
+            vm.save()
+            power_off(vm)
+            remove_container(vm)
+        try:
+            nocow_dir(target.parent)
+            shutil.rmtree(part, ignore_errors=True)
+            clone_dir(vm.dir / "storage", part / "storage")
+            meta = {
+                "tag": tag,
+                "os": vm.os,
+                "ram": vm.state["ram"],
+                "cpus": vm.state["cpus"],
+                "disk": vm.state["disk"],
+                "source": name,
+                "created": time.strftime("%Y-%m-%d %H:%M"),
+            }
+            (part / "snapshot.json").write_text(json.dumps(meta, indent=2))
+            shutil.rmtree(target, ignore_errors=True)
+            part.rename(target)
+        finally:
+            shutil.rmtree(part, ignore_errors=True)
+            if was_running and restart:
+                start_vm(
+                    vm,
+                    vm.os,
+                    vm.state["ram"],
+                    vm.state["cpus"],
+                    vm.state["disk"],
+                    None if kept else 8.0,
+                    gpu=vm.state.get("gpu"),
+                )
+                vm.state["keep"] = kept
+                vm.save()
+    if was_running and restart:
+        wait_ready(vm, wait)
     return target
 
 
@@ -1351,9 +1572,8 @@ def snapshot_restore(name: str, tag: str, wait: float = 15.0) -> Vm:
     vm = Vm(name)
     if vm.external:
         die(f"{name} is run by {vm.unit or vm.ssh} and keeps its own disk")
-    with vm.in_use():
-        run_runtime("stop", "-t", "120", vm.container, capture_output=True)
-        run_runtime("rm", "-f", vm.container, capture_output=True)
+    with vm.in_use(), vm.changing():
+        remove_container(vm)
         nocow_dir(vm.dir)
         clone_dir(snap / "storage", vm.dir / "storage")
         start_vm(
@@ -1466,24 +1686,26 @@ def finish_golden(vm: Vm, os_name: str, profile: str | None = None) -> Path:
     """Stop a build VM and promote its storage directory to the golden image.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
-    run_runtime("stop", "-t", "120", vm.container, stdout=subprocess.DEVNULL)
-    run_runtime("rm", "-f", vm.container, stdout=subprocess.DEVNULL)
     target = golden_dir() / os_name
-    shutil.rmtree(target, ignore_errors=True)
-    nocow_dir(target.parent)
-    os.rename(vm.dir / "storage", target)
-    meta: dict[str, Any] = {
-        "os": os_name,
-        "ram": vm.state["ram"],
-        "cpus": vm.state["cpus"],
-        "disk": vm.state["disk"],
-        "built": time.strftime("%Y-%m-%d %H:%M"),
-    }
-    if profile:
-        meta["profile"] = profile
-    (target / "golden.json").write_text(json.dumps(meta, indent=2))
-    shutil.rmtree(vm.dir, ignore_errors=True)
+    with vm.changing():
+        power_off(vm)
+        remove_container(vm)
+        shutil.rmtree(target, ignore_errors=True)
+        nocow_dir(target.parent)
+        os.rename(vm.dir / "storage", target)
+        meta: dict[str, Any] = {
+            "os": os_name,
+            "ram": vm.state["ram"],
+            "cpus": vm.state["cpus"],
+            "disk": vm.state["disk"],
+            "built": time.strftime("%Y-%m-%d %H:%M"),
+        }
+        if profile:
+            meta["profile"] = profile
+        (target / "golden.json").write_text(json.dumps(meta, indent=2))
+        vm.delete()
     return target
 
 
@@ -1499,34 +1721,36 @@ def build_vm(
     """Build a golden VM image for windows, linux, or macos.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     target = golden_dir() / os_name
     if (target / "golden.json").exists() and not force:
         die(f"{target} already exists; pass --force to rebuild")
     vm = Vm(f"build-{os_name}")
-    run_runtime("rm", "-f", vm.container, capture_output=True)
-    shutil.rmtree(vm.dir, ignore_errors=True)
-    storage = nocow_dir(vm.dir / "storage")
     spec = OS_SPECS[os_name]
     extra_args: list[str] = []
     extra_env: dict[str, str] = {}
     marker: str | None = None
+    with vm.changing():
+        remove_container(vm)
+        vm.delete()
+    with vm.changing():
+        storage = nocow_dir(vm.dir / "storage")
+        if os_name == "windows":
+            build_windows_oem(vm.dir / "oem", profile=profile)
+            extra_args = ["-v", f"{vm.dir / 'oem'}:/oem"]
+            iso = cache_dir() / "windows-win11x64.iso"
+            if iso.exists():
+                extra_args += ["-v", f"{iso}:/custom.iso:ro"]
+            marker = r"C:\OEM\done.txt"
+        elif os_name == "linux":
+            seed = linux_seed(storage)
+            extra_args = ["-v", f"{seed}:/seed.iso:ro"]
+            extra_env = {"ARGUMENTS": "-drive file=/seed.iso,if=virtio,format=raw,readonly=on"}
+            marker = "/var/lib/ci-ready"
 
-    if os_name == "windows":
-        build_windows_oem(vm.dir / "oem", profile=profile)
-        extra_args = ["-v", f"{vm.dir / 'oem'}:/oem"]
-        iso = cache_dir() / "windows-win11x64.iso"
-        if iso.exists():
-            extra_args += ["-v", f"{iso}:/custom.iso:ro"]
-        marker = r"C:\OEM\done.txt"
-    elif os_name == "linux":
-        seed = linux_seed(storage)
-        extra_args = ["-v", f"{seed}:/seed.iso:ro"]
-        extra_env = {"ARGUMENTS": "-drive file=/seed.iso,if=virtio,format=raw,readonly=on"}
-        marker = "/var/lib/ci-ready"
-
-    resolved_ram = "8G" if os_name == "macos" else (ram or spec["ram"])
-    start_vm(vm, os_name, resolved_ram, cpus or spec["cpus"], disk or spec["disk"], None, extra_env, extra_args)
+        resolved_ram = "8G" if os_name == "macos" else (ram or spec["ram"])
+        start_vm(vm, os_name, resolved_ram, cpus or spec["cpus"], disk or spec["disk"], None, extra_env, extra_args)
     print(f"agent-vm: building {os_name}; watch at http://127.0.0.1:{vm.state['ports']['web']}/", flush=True)
     if os_name == "macos":
         print(

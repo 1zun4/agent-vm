@@ -8,16 +8,19 @@ from typing import NamedTuple
 GIB = 1 << 30
 
 
-class Disposable(NamedTuple):
-    """A running disposable VM: when it started, when it was last used, and the hours it was given.
+class Running(NamedTuple):
+    """A running VM: how many seconds ago it started and was last used, and how many hours it may run.
+
+    A `kept` one has a disk that outlives it, so it only shuts down.
 
     @agent claude-opus-5-6
     """
 
     name: str
-    started: float
-    used: float
+    age: float
+    unused: float
     hours: float
+    kept: bool = False
 
 
 def ram_bytes(size: str) -> int:
@@ -44,8 +47,12 @@ def container_memory(ram: str, gpu: bool) -> int:
 def usage_bytes(usage: str) -> int:
     """Bytes in use from the `MemUsage` column of `docker stats` (`6.1GiB / 7GiB`) or `podman stats` (`6.5GB / 8.6GB`).
 
+    Docker writes `-- / --` for a container that just went away.
+
     @agent claude-opus-5-6
     """
+    if usage.startswith("--"):
+        return 0
     match = re.match(r"([\d.]+)\s*([KMGT]?)(I?)B", usage.strip().upper())
     if not match:
         raise ValueError(f"cannot read the memory usage {usage!r}")
@@ -77,35 +84,60 @@ def refusal(name: str, needed: int, available: int, total: int, promised: int) -
     return text + (f", {promised / GIB:.1f} GiB of it promised to running VMs" if promised else "")
 
 
-def low_memory(available: int, total: int) -> str | None:
-    """Why a disposable VM has to stop right now, or None while at least half the reserve is free.
+def disk_refusal(needed: int, free: int) -> str | None:
+    """Why a disk of `needed` bytes may not be copied, or None when 10 GiB stay free for what its VM will write.
 
     @agent claude-opus-5-6
     """
-    if available >= reserve(total) // 2:
+    if free >= needed + 10 * GIB:
+        return None
+    return (
+        f"not enough free disk space: the VM's disk takes {needed / GIB:.1f} GiB and needs 10.0 GiB more to run, "
+        f"but only {free / GIB:.1f} GiB is free"
+    )
+
+
+def low_memory(available: int, total: int, falling: int = 0) -> str | None:
+    """Why a VM has to stop right now, or None while at least half the reserve is free.
+
+    `falling` is what the host lost in the last half second. Below the full reserve that counts as going on for the 1.5
+    seconds a stop can take. Above it, the VMs may only be taking what they were promised, which never touches the reserve.
+
+    @agent claude-opus-5-6
+    """
+    expected = available - 3 * falling if available < reserve(total) else available
+    if expected >= reserve(total) // 2:
         return None
     return f"stopped because its host ran low on memory ({available / GIB:.1f} GiB free)"
 
 
-def overdue(vm: Disposable, now: float) -> str | None:
-    """Why a disposable VM is over its time, or None: 30 minutes unused, or its hours are up, at most 8.
+def out_of_memory(available: int, total: int) -> bool:
+    """Tell whether so little memory is left that a VM cannot get the time to shut down cleanly.
 
     @agent claude-opus-5-6
     """
-    hours = min(vm.hours, 8)
-    if now - vm.started >= hours * 3600:
-        return f"stopped at its limit of {hours:g} hours"
-    if now - vm.used >= 1800:
-        return "stopped after 30 minutes without use"
+    return available < reserve(total) // 4
+
+
+def overdue(vm: Running) -> str | None:
+    """Why a VM is over its time, or None: its hours are up, or nothing used it for 30 minutes, 2 hours for a kept one.
+
+    @agent claude-opus-5-6
+    """
+    if vm.age >= vm.hours * 3600:
+        return f"stopped at its limit of {vm.hours:g} hours"
+    if vm.unused >= (7200 if vm.kept else 1800):
+        return f"stopped after {'2 hours' if vm.kept else '30 minutes'} without use"
     return None
 
 
-def due(vms: list[Disposable], available: int, total: int, now: float) -> dict[str, str]:
-    """Which disposable VMs have to stop now and why: only the newest while memory runs low, else all over their time.
+def due(vms: list[Running], low: str | None) -> dict[str, str]:
+    """Which VMs have to stop now and why.
+
+    While memory runs `low` that is only the newest, a kept one after all others, else every VM over its time.
 
     @agent claude-opus-5-6
     """
-    low = low_memory(available, total)
     if low and vms:
-        return {max(vms, key=lambda vm: vm.started).name: low}
-    return {vm.name: reason for vm in vms if (reason := overdue(vm, now))}
+        return {min(vms, key=lambda vm: (vm.kept, vm.age)).name: low}
+    return {vm.name: reason for vm in vms if (reason := overdue(vm))}

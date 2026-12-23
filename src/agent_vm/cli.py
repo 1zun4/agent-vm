@@ -492,6 +492,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     @agent gemini-4-neon
     """
     name = args.name or f"run-{args.os or 'snap'}-{os.getpid()}"
+    if core.Vm(name).state:
+        core.die(f"{name} exists already, and `run` would delete it; pass another --name")
     try:
         vm = core.up_vm(
             name=name,
@@ -766,13 +768,13 @@ def main(argv: list[str] | None = None) -> None:
     """
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.verb in ("up", "run", "list"):
-        core.sweep_stopped()
     if args.verb == "snapshot" and args.action in ("save", "restore") and not args.name:
         core.die(f"`agent-vm snapshot {args.action}` requires TAG and VM_NAME")
     if args.verb == "run" and not (args.os or args.from_snapshot):
         core.die("`agent-vm run` requires --os or --from")
     try:
+        if args.verb in ("up", "run", "list"):
+            core.sweep_stopped()
         code = int(args.handler(args) or 0)
     except (OSError, RuntimeError, ValueError, TimeoutError, subprocess.SubprocessError) as exc:
         core.die(str(exc))

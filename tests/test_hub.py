@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
+from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -40,6 +41,7 @@ class Runtime:
     def __init__(self) -> None:
         self.running: dict[str, list[str]] = {}
         self.calls: list[tuple[str, ...]] = []
+        self.silent = False
 
     def option(self, container: str, name: str) -> str:
         return self.running[container][self.running[container].index(name) + 1]
@@ -47,20 +49,31 @@ class Runtime:
     def __call__(self, *args: str, **_: Any) -> subprocess.CompletedProcess[str]:
         self.calls.append(args)
         out = ""
+        if self.silent:
+            return subprocess.CompletedProcess(args, 1, "", "dial unix /var/run/docker.sock: connect: no such file or directory")
         if args[0] == "run":
             self.running[args[args.index("--name") + 1]] = list(args)
-        elif args[0] in ("rm", "stop"):
+        elif args[0] == "rm":
             self.running.pop(args[-1], None)
         elif args[0] == "ps":
             out = "\n".join(self.running)
         elif args[0] == "stats":
             out = "\n".join(f"{name} 1GiB / 4GiB" for name in args[4:])
         elif args[:2] == ("inspect", "-f"):
-            out = str(args[-1] in self.running).lower()
+            if args[-1] not in self.running:
+                return subprocess.CompletedProcess(args, 1, "\n", f"error: no such object: {args[-1]}")
+            [home] = [option.partition("=")[2] for option in self.running[args[-1]] if option.startswith("agent-vm-home=")]
+            out = f"true {home}\n"
         elif args[0] == "inspect":
             caps = {name: int(self.option(name, "--memory")) for name in args[1:]}
             out = json.dumps([{"Name": f"/{n}", "Config": {"Env": []}, "HostConfig": {"Memory": m}} for n, m in caps.items()])
         return subprocess.CompletedProcess(args, 0, out, "")
+
+    def agent(self, vm: core.Vm, **_: float) -> Any:
+        """Answer for a guest agent whose guest goes off as soon as it is asked to."""
+        channel = mock.Mock()
+        channel.sock.sendall = lambda request: self.running.pop(vm.container) if b"guest-shutdown" in request else None
+        return channel
 
 
 class Screen(socketserver.ThreadingTCPServer):
@@ -131,7 +144,7 @@ class Hub:
     """
 
     def __init__(self, home: Path, runtime: Runtime, screen: Screen):
-        self.home, self.runtime, self.screen = home, runtime, screen
+        self.home, self.runtime, self.screen, self.guard = home, runtime, screen, hub.Guard()
         self.server = uvicorn.Server(
             uvicorn.Config(hub.application(TOKEN), port=0, log_level="warning", timeout_graceful_shutdown=1)
         )
@@ -169,6 +182,12 @@ class Hub:
         time.sleep(0.25)
         seen, self.screen.events = self.screen.events, []
         return seen
+
+    def age(self, name: str, minutes: float) -> None:
+        """Make a VM look as if it was started and last used that long ago."""
+        folder, then = self.home / "runs" / name, time.time() - 60 * minutes
+        for path in (folder / "state.json", *(folder / "ctl").glob("*.lock")):
+            os.utime(path, (then, then))
 
 
 def wait_until(done: Callable[[], bool]) -> None:
@@ -213,6 +232,7 @@ def live(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Hub]:
     monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
     monkeypatch.setenv("AGENT_VM_RUNTIME", "docker")
     monkeypatch.setattr(core, "run_runtime", runtime)
+    monkeypatch.setattr(core, "qga", runtime.agent)
     monkeypatch.setattr(core, "has_dri_gpu", lambda: False)
     monkeypatch.setattr(core, "free_port", lambda: screen.server_address[1])
     monkeypatch.setattr(core, "wait_ready", lambda vm, minutes: None)
@@ -220,6 +240,7 @@ def live(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Hub]:
     monkeypatch.setattr(hub, "capture_image", lambda vm: Image.new("RGB", (320, 200), "teal"))
     monkeypatch.setattr(hub, "STOPPED", {})
     running = Hub(tmp_path, runtime, screen)
+    running.guard.since = 0
     yield running
     running.server.should_exit = True
     running.thread.join(10)
@@ -374,21 +395,20 @@ def test_input_becomes_mouse_and_keys(live: Hub) -> None:
 
 
 def test_low_memory_stops_the_newest_vm_and_says_why(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
-    """Verify the check takes disposable VMs one by one, tells their viewers, and never a kept one.
+    """Verify the check takes disposable VMs one by one, then shuts a kept one down, and tells their viewers.
 
     @agent claude-opus-5-6
     """
     live.boot("new-linux")
     live.boot("new-linux")
     core.up_vm("mine", os_name="linux", keep=True)
-    for age, name in enumerate(("mine", "linux-2", "linux-1")):
-        started = time.time() - 60 * age
-        os.utime(live.home / "runs" / name / "state.json", (started, started))
+    for minutes, name in enumerate(("mine", "linux-2", "linux-1")):
+        live.age(name, minutes)
     monkeypatch.setattr(core, "host_memory", lambda: (GIB // 2, 32 * GIB))
 
     with live.video("linux-2") as video, live.control("linux-2") as viewer:
         chunk(video)
-        hub.stop_due()
+        live.guard.look()
         live.screen.hang_up()
         while (last := chunk(video))[0] != hub.END:
             pass
@@ -401,9 +421,67 @@ def test_low_memory_stops_the_newest_vm_and_says_why(monkeypatch: pytest.MonkeyP
     assert list(live.runtime.running) == ["vm-linux-1", "vm-mine"]
     assert live.shut_down("linux-2") == {"ok": True}
     assert hub.STOPPED["linux-2"] == reason
-    hub.stop_due()
-    hub.stop_due()
+    live.guard.look()
     assert list(live.runtime.running) == ["vm-mine"]
+    live.guard.look()
+    assert not live.runtime.running
+    assert (live.home / "runs" / "mine" / "storage" / "golden.json").exists()
+
+
+def test_memory_that_shrinks_fast_counts_as_gone(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify the check does not wait until the memory another program takes is used up.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    for available, running in ((1.5, 1), (6, 1), (4, 1), (2, 1), (1.5, 0)):
+        monkeypatch.setattr(core, "host_memory", lambda available=available: (int(available * GIB), 32 * GIB))
+        live.guard.look()
+        assert len(live.runtime.running) == running
+
+
+def test_a_vm_that_does_not_stop_lets_the_others_go_first(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify one stuck container does not switch the check off for the rest, and is tried again later.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    live.boot("new-linux")
+    live.age("linux-1", 1)
+    remove = core.remove_container
+    monkeypatch.setattr(core, "remove_container", lambda vm: core.die("stuck") if vm.name == "linux-2" else remove(vm))
+    monkeypatch.setattr(core, "host_memory", lambda: (GIB // 2, 32 * GIB))
+    live.guard.look()
+    assert len(live.runtime.running) == 2
+    live.guard.look()
+    assert list(live.runtime.running) == ["vm-linux-2"]
+    monkeypatch.setattr(core, "remove_container", remove)
+    live.guard.look()
+    assert list(live.runtime.running) == ["vm-linux-2"]
+    live.guard.look(everything=True)
+    assert not live.runtime.running
+
+
+def test_a_build_without_its_builder_is_stopped_too(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify a build runs at most 8 hours, gives way when memory runs low, and keeps its disk.
+
+    @agent claude-opus-5-6
+    """
+    for name in ("build-linux", "build-windows"):
+        vm = core.Vm(name)
+        (vm.dir / "storage").mkdir(parents=True)
+        with vm.changing():
+            core.start_vm(vm, "linux", "3G", "2", "40G", None)
+    live.age("build-linux", 7 * 60)
+    live.guard.look(everything=True)
+    assert len(live.runtime.running) == 2
+    live.age("build-linux", 8 * 60)
+    live.guard.look(everything=True)
+    assert list(live.runtime.running) == ["vm-build-windows"]
+    monkeypatch.setattr(core, "host_memory", lambda: (GIB // 2, 32 * GIB))
+    live.guard.look()
+    assert not live.runtime.running
+    assert (live.home / "runs" / "build-linux" / "storage").exists()
 
 
 def test_a_vm_counts_as_booted_once_its_desktop_shows(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
@@ -443,7 +521,7 @@ def test_a_vm_that_was_stopped_can_come_back(monkeypatch: pytest.MonkeyPatch, li
     live.boot("new-linux")
     assert live.shut_down("linux-1") == {"ok": True}
     down, off = core.down_vm, threading.Event()
-    monkeypatch.setattr(core, "down_vm", lambda name: off.wait(5) and down(name))
+    monkeypatch.setattr(core, "down_vm", lambda name, **how: off.wait(5) and down(name, **how))
     stopping = threading.Thread(target=live.shut_down, args=("mine",))
     stopping.start()
     wait_until(lambda: live.booted() == [])
@@ -456,44 +534,75 @@ def test_a_vm_that_was_stopped_can_come_back(monkeypatch: pytest.MonkeyPatch, li
     assert live.booted() == ["linux-1", "mine"]
     assert live.boot("mine") == {"ok": True, "id": "mine"}
     monkeypatch.setattr(core, "host_memory", lambda: (GIB // 2, 32 * GIB))
-    hub.stop_due()
+    live.guard.look()
     assert live.booted() == ["mine"]
 
 
 def test_a_vm_in_use_does_not_count_as_unused(live: Hub) -> None:
-    """Verify a viewer and a running guest command both keep a VM, which is due 30 minutes after the last of them.
+    """Verify a viewer, a running guest command and an SSH session all keep a VM, due 30 minutes after the last of them.
 
     @agent claude-opus-5-6
     """
     live.boot("new-linux")
     vm = core.Vm("linux-1")
-
-    def age(minutes: float) -> None:
-        then = time.time() - 60 * minutes
-        for path in (vm.dir / "state.json", *(vm.dir / "ctl").glob("*.lock")):
-            os.utime(path, (then, then))
-
-    age(31)
+    live.age("linux-1", 31)
     with vm.in_use():
-        hub.stop_due()
+        live.guard.look(everything=True)
     with (vm.dir / "ctl" / "qga.lock").open("w") as command:
         core.fcntl.flock(command, core.fcntl.LOCK_EX)
-        age(31)
-        hub.stop_due()
-    age(31)
+        live.age("linux-1", 31)
+        live.guard.look(everything=True)
+    live.age("linux-1", 31)
+    with socket.create_connection(live.screen.server_address):
+        live.guard.look(everything=True)
     with live.video("linux-1") as video:
         chunk(video)
-        age(31)
-        hub.stop_due()
+        live.age("linux-1", 31)
+        live.guard.look(everything=True)
     wait_until(lambda: not DISPLAYS)
     assert time.time() - vm.last_used() < 5
-    age(29)
-    hub.stop_due()
+    live.age("linux-1", 29)
+    live.guard.look(everything=True)
     assert live.booted() == ["linux-1"]
-    age(31)
-    hub.stop_due()
+    live.age("linux-1", 31)
+    live.guard.look(everything=True)
     assert live.booted() == []
     assert hub.STOPPED == {"linux-1": "stopped after 30 minutes without use"}
+
+
+def test_a_forgotten_kept_vm_is_shut_down_with_its_disk_kept(live: Hub) -> None:
+    """Verify a kept VM gives its memory back after 2 hours without use and starts from the same disk again.
+
+    @agent claude-opus-5-6
+    """
+    core.up_vm("mine", os_name="linux", keep=True)
+    (live.home / "runs" / "mine" / "storage" / "work").touch()
+    live.age("mine", 119)
+    live.guard.look(everything=True)
+    assert live.booted() == ["mine"]
+    live.age("mine", 121)
+    live.guard.look(everything=True)
+    assert live.booted() == [] and hub.STOPPED == {"mine": "stopped after 2 hours without use"}
+    assert live.boot("mine") == {"ok": True, "id": "mine"}
+    assert (live.home / "runs" / "mine" / "storage" / "work").exists()
+
+
+def test_time_nobody_could_look_does_not_count_as_unused(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify a VM that was watched outlives a new hub, and one that ran while its host slept outlives the wake-up.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    live.age("linux-1", 31)
+    hub.Guard().look(everything=True)
+    assert live.booted() == ["linux-1"]
+
+    slept = core.suspended()
+    monkeypatch.setattr(core, "suspended", lambda: slept + 9 * 3600)
+    live.age("linux-1", 9 * 60 + 10)
+    live.guard.look(everything=True)
+    assert live.booted() == ["linux-1"]
+    assert 9 * 60 < core.Vm("linux-1").age() < 11 * 60
 
 
 def test_a_vm_stays_while_its_snapshot_is_saved_or_restored(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
@@ -507,7 +616,7 @@ def test_a_vm_stays_while_its_snapshot_is_saved_or_restored(monkeypatch: pytest.
     def slow(source: Path, target: Path) -> None:
         clone(source, target)
         copies.append(target)
-        if target.parent.name in ("signed-in", "linux-1"):
+        if target.parent.name in ("signed-in.part", "linux-1"):
             assert live.boot("new-linux")["ok"]
 
     monkeypatch.setattr(core, "clone_dir", slow)
@@ -516,6 +625,148 @@ def test_a_vm_stays_while_its_snapshot_is_saved_or_restored(monkeypatch: pytest.
     assert len(copies) == 4
     assert live.booted() == ["linux-1", "linux-2", "linux-3"]
     assert (live.home / "runs" / "linux-1" / "storage" / "golden.json").exists()
+
+
+def test_a_disk_is_not_touched_while_it_is_copied(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify nothing starts, stops or sweeps a VM whose disk another process copies.
+
+    @agent claude-opus-5-6
+    """
+    core.up_vm("mine", os_name="linux", keep=True)
+    live.boot("new-linux")
+    clone, refused = core.clone_dir, []
+
+    def attempt(source: Path, target: Path) -> None:
+        name = "mine" if target.parent.name == "signed-in.part" else target.parent.name
+        for act in (lambda: core.up_vm(name, os_name="linux"), lambda: core.down_vm(name)):
+            with pytest.raises(SystemExit, match=f"{name} is being started, stopped, saved or restored"):
+                act()
+            refused.append(name)
+        core.sweep_stopped()
+        clone(source, target)
+
+    monkeypatch.setattr(core, "clone_dir", attempt)
+    core.snapshot_save("mine", "signed-in")
+    core.up_vm("linux-7", os_name="linux")
+    assert refused == ["mine", "mine", "linux-7", "linux-7"]
+    assert live.booted() == ["linux-1", "linux-7", "mine"]
+
+
+def test_a_failed_snapshot_loses_neither_the_vm_nor_the_older_one(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify the VM runs on as before, or is kept when it cannot start again, whatever happens to the copy.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    core.snapshot_save("linux-1", "signed-in")
+    monkeypatch.setattr(core, "clone_dir", lambda source, target: core.die("copying the disk failed: disk full"))
+    with pytest.raises(SystemExit, match="disk full"):
+        core.snapshot_save("linux-1", "signed-in")
+    assert live.booted() == ["linux-1"]
+    assert core.Vm("linux-1").disposable
+    assert [path.name for path in (live.home / "snapshots").iterdir()] == ["signed-in"]
+
+    monkeypatch.setattr(core, "host_memory", lambda: (2 * GIB, 32 * GIB))
+    with pytest.raises(SystemExit, match="not enough free memory"):
+        core.snapshot_save("linux-1", "signed-in")
+    core.sweep_stopped()
+    assert (live.home / "runs" / "linux-1" / "storage" / "golden.json").exists()
+    assert [device["id"] for device in live.json("/api/devices")["simulators"] if device["version"] == "Kept VM"] == ["linux-1"]
+
+
+def test_a_vm_whose_starter_dies_is_seen_or_swept(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify a container always has its state, and a copy without a container does not stay.
+
+    @agent claude-opus-5-6
+    """
+
+    def die_after_run(*args: str, **how: Any) -> subprocess.CompletedProcess[str]:
+        done = live.runtime(*args, **how)
+        if args[0] == "run":
+            raise KeyboardInterrupt
+        return done
+
+    with monkeypatch.context() as patched:
+        patched.setattr(core, "run_runtime", die_after_run)
+        with pytest.raises(KeyboardInterrupt):
+            core.up_vm("linux-1", os_name="linux")
+    assert live.booted() == ["linux-1"]
+    live.age("linux-1", 31)
+    live.guard.look(everything=True)
+    assert live.booted() == [] and not (live.home / "runs" / "linux-1").exists()
+
+    with monkeypatch.context() as patched:
+        patched.setattr(core, "start_vm", mock.Mock(side_effect=KeyboardInterrupt))
+        with pytest.raises(KeyboardInterrupt):
+            core.up_vm("linux-2", os_name="linux")
+    assert (live.home / "runs" / "linux-2" / "storage").exists()
+    core.sweep_stopped()
+    assert not (live.home / "runs" / "linux-2").exists()
+
+
+def test_a_silent_runtime_is_no_reason_to_delete_a_vm(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify a VM whose state is unknown keeps its disk, and that T3 Code gets an error and not a list without it.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    live.runtime.silent = True
+    for act in (core.sweep_stopped, lambda: core.down_vm("linux-1")):
+        with pytest.raises(RuntimeError, match="docker does not answer: .* no such file or directory"):
+            act()
+    with pytest.raises(HTTPError) as unknown:
+        live.json("/api/devices")
+    assert unknown.value.code == 503
+    live.guard.look(everything=True)
+    live.runtime.silent = False
+    assert live.booted() == ["linux-1"]
+    assert (live.home / "runs" / "linux-1" / "storage").exists()
+
+
+def test_two_data_directories_do_not_take_each_others_vms(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify names are shared with the VMs of another directory, but not the VMs themselves.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    with monkeypatch.context() as patched:
+        patched.setenv("AGENT_VM_HOME", str(live.home / "second"))
+        (live.home / "second").mkdir()
+        (live.home / "second" / "golden").symlink_to(live.home / "golden")
+        assert not core.Vm("linux-1").running()
+        for act in (lambda: core.up_vm("linux-1", os_name="linux"), lambda: core.down_vm("linux-1")):
+            with pytest.raises(SystemExit, match="the name linux-1 is taken by a VM in "):
+                act()
+        assert live.boot("new-linux") == {"ok": True, "id": "linux-2"}
+        core.sweep_stopped()
+    assert list(live.runtime.running) == ["vm-linux-1", "vm-linux-2"]
+    assert live.booted() == ["linux-1"]
+
+
+def test_what_others_take_during_a_start_does_not_count_as_free(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify free memory is read after the other VMs' use, and once more when the new VM runs.
+
+    @agent claude-opus-5-6
+    """
+    free = [30 * GIB]
+    monkeypatch.setattr(core, "host_memory", lambda: (free[0], 32 * GIB))
+    live.boot("new-linux")
+
+    def grow(after: str, left: int) -> Callable[..., subprocess.CompletedProcess[str]]:
+        def run(*args: str, **how: Any) -> subprocess.CompletedProcess[str]:
+            done = live.runtime(*args, **how)
+            free[0] = left if args[0] == after else free[0]
+            return done
+
+        return run
+
+    for after, left, refusal in (("stats", 8 * GIB, "3.0 GiB of it promised"), ("run", 4 * GIB, "at the same moment")):
+        free[0] = 30 * GIB
+        with monkeypatch.context() as patched:
+            patched.setattr(core, "run_runtime", grow(after, left))
+            assert refusal in live.boot("new-linux")["error"]
+        assert list(live.runtime.running) == ["vm-linux-1"]
+        assert [path.name for path in (live.home / "runs").iterdir()] == ["linux-1"]
 
 
 def test_a_screen_too_large_to_hold_is_not_read(live: Hub) -> None:
@@ -600,5 +851,5 @@ def test_a_container_that_does_not_stop_keeps_its_disk(monkeypatch: pytest.Monke
     assert live.runtime.running == {"vm-linux-1": stubborn}
     assert live.booted() == ["linux-1"]
     assert live.shut_down("linux-1") == {"ok": True}
-    assert live.runtime.calls[-2:] == [("rm", "-f", "vm-linux-1"), ("inspect", "-f", "{{.State.Running}}", "vm-linux-1")]
+    assert ("rm", "-f", "vm-linux-1") in live.runtime.calls
     assert live.booted() == []

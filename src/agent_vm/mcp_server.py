@@ -180,8 +180,8 @@ def vm_list() -> str:
 
     @agent gemini-4-neon
     """
-    core.sweep_stopped()
-    return core.list_state()
+    _call(core.sweep_stopped)
+    return _call(core.list_state)[0]
 
 
 @mcp.tool()
@@ -198,7 +198,7 @@ def vm_up(
 
     @agent gemini-4-neon
     """
-    core.sweep_stopped()
+    _call(core.sweep_stopped)
     vm, _ = _call(
         core.up_vm,
         name=name,
@@ -837,6 +837,7 @@ def vm_exec(
 
     Windows note: when `desktop=False`, commands run as SYSTEM (`$env:CI_HOME` is set to `C:\\Users\\ci`; use `C:\\Users\\ci\\AppData\\...` or `desktop=True` for user `ci`'s profile and GUI).
     Pass `desktop=True` to run in user `ci`'s visible desktop session and wait; `detach=True` launches a GUI app there and returns immediately.
+    A detached job does not count as use: with a hub, a VM without a call or viewer stops after 30 minutes (2 hours with `keep=True`), so look in on it.
     On Linux, pass `user="ci"` to run fast non-GUI commands as `ci` instead of root.
 
     @agent gemini-4-neon
