@@ -935,6 +935,7 @@ class Computer:
         self.units = {"studio.service": "inactive", "studio-gpu.service": "inactive"}
         self.colour = "navy"
         self.events: list[dict[str, Any]] = []
+        self.rows: list[list[str]] = []
         self.asked = 0
         self.free = threading.Event()
         self.free.set()
@@ -967,8 +968,13 @@ class Computer:
             core.die("pasting failed: the clipboard is busy")
         self.events.append({"type": "paste", "data": text})
 
-    def letter(self, vm: core.Vm, letter: str) -> None:
-        self.events.append({"type": "letter", "data": letter})
+    @contextlib.contextmanager
+    def helper(self, vm: core.Vm) -> Iterator[Any]:
+        """Take what goes to Windows in one request."""
+        row: list[dict[str, Any]] = []
+        yield mock.Mock(call=lambda command, events: row.extend(events))
+        self.rows.append([e["data"]["key"]["data"] if e["type"] == "key" else e["data"] for e in row])
+        self.events += row
 
     def __enter__(self) -> Self:
         return self
@@ -995,7 +1001,7 @@ def computer(monkeypatch: pytest.MonkeyPatch, live: Hub) -> Computer:
     monkeypatch.setattr(display, "capture_desktop", machine.picture)
     monkeypatch.setattr(display, "controls", lambda vm: machine)
     monkeypatch.setattr(display, "paste_text", machine.paste)
-    monkeypatch.setattr(display, "type_letter", machine.letter)
+    monkeypatch.setattr(display, "GuestInput", machine.helper)
     return machine
 
 
@@ -1049,6 +1055,9 @@ def test_a_permanent_machine_is_watched_and_driven_from_inside(live: Hub, comput
         viewer.send(message(hub.PASTE, requestId=9, text="ä"))
         assert json.loads(viewer.recv()[1:]) == {"requestId": 9, "ok": True}
         wait_until(lambda: computer.events[-1] == {"type": "letter", "data": "ä"})
+        viewer.send(message(hub.PASTE, requestId=10, text="😀"))
+        assert json.loads(viewer.recv()[1:]) == {"requestId": 10, "ok": True}
+        assert computer.events.pop() == {"type": "paste", "data": "😀"}
     assert {"type": "abs", "data": {"axis": "y", "value": 32767}} in computer.events
     pressed = [e["data"] for e in computer.events if e["type"] == "btn"]
     assert pressed == [{"button": "left", "down": True}, {"button": "left", "down": False}]
@@ -1078,6 +1087,40 @@ def test_a_viewer_who_leaves_a_busy_machine_holds_no_key_down(live: Hub, compute
     assert seen == [("shift", True), ("x", None), ("y", None), *notch, *notch, ("shift", False)]
 
 
+def test_symbols_typed_fast_reach_windows_together(live: Hub, computer: Computer) -> None:
+    """Verify the keys around them share one request, except those QEMU has to press or release itself.
+
+    T3 Code lets go of the Shift key around every symbol it sends as text.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("studio")
+    shift, b = 0xE1, 0x05
+    keys = [("up", shift), "!", ("down", shift), ("up", shift), "?", ("down", b), ("up", b), ("down", shift), "ä", ("up", shift)]
+    with live.control("studio") as viewer:
+        viewer.recv()
+        viewer.recv()
+        computer.free.clear()
+        viewer.send(message(hub.KEY, type="down", usage=shift))
+        wait_until(lambda: computer.asked == 1)
+        for key in keys:
+            text = isinstance(key, str)
+            viewer.send(message(hub.PASTE, requestId=1, text=key) if text else message(hub.KEY, type=key[0], usage=key[1]))
+        wait_until(lambda: DISPLAYS["studio"].inputs.qsize() == len(keys))
+        computer.free.set()
+        wait_until(lambda: len(computer.events) == 1 + len(keys))
+    assert computer.rows == [["!", "shift", "shift", "?", "b", "b", "shift", "ä", "shift"]]
+    typed = [e["data"] if e["type"] == "letter" else (e["data"]["key"]["data"], e["data"]["down"]) for e in computer.events]
+    assert typed[:4] == [("shift", True), ("shift", False), "!", ("shift", True)]
+
+    screen = display.GuestDisplay.__new__(display.GuestDisplay)
+    screen.held = {"ctrl"}
+    down, up = ([{"type": "key", "data": {"key": {"data": "b"}, "down": pressed}}] for pressed in (True, False))
+    letter, release = [{"type": "letter", "data": "?"}], [{"type": "key", "data": {"key": {"data": "ctrl"}, "down": False}}]
+    assert screen.along([letter, down, up, down]) == 3
+    assert screen.along([letter, letter, release, letter]) == 2
+
+
 def test_every_key_reaches_a_machine_on_another_host() -> None:
     """Verify each key T3 Code can send has a Windows key code.
 
@@ -1085,6 +1128,50 @@ def test_every_key_reaches_a_machine_on_another_host() -> None:
     """
     for code in display.QCODES.values():
         assert virtual_key(code)
+
+
+def test_a_picture_that_stays_away_ends_the_stream_with_the_reason(
+    monkeypatch: pytest.MonkeyPatch, live: Hub, computer: Computer
+) -> None:
+    """Verify a picture that fails for a moment only stands still, and that a key is released although the picture ended first.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("studio")
+    failed: list[bool] = []
+    locked = threading.Event()
+
+    def picture(vm: core.Vm, jpeg: bool = False) -> bytes:
+        if locked.is_set():
+            failed.append(True)
+            core.die("capturing the desktop failed: " + "ungültig " * 12)
+        return computer.picture(vm, jpeg)
+
+    monkeypatch.setattr(display, "capture_desktop", picture)
+    with live.video("studio") as video, live.control("studio") as viewer:
+        assert chunk(video)[0] == hub.SEED
+        viewer.recv()
+        viewer.recv()
+        viewer.send(message(hub.KEY, type="down", usage=0xE1))
+        wait_until(lambda: len(computer.events) == 1)
+        locked.set()
+        wait_until(lambda: failed)
+        computer.colour = "red"
+        locked.clear()
+        while chunk(video)[0] != hub.SEED:
+            pass
+        monkeypatch.setattr(display, "PATIENCE", 0)
+        locked.set()
+        while (last := chunk(video))[0] != hub.END:
+            pass
+        reason = json.loads(last[1])["reason"]
+        assert reason.startswith("Sam's Windows gives no picture: capturing the desktop failed: ungültig")
+        with pytest.raises(ConnectionClosed) as closed:
+            viewer.recv()
+        assert closed.value.rcvd.code == 4001 and len(closed.value.rcvd.reason) > 100
+        assert reason.startswith(closed.value.rcvd.reason)
+    wait_until(lambda: len(computer.events) == 2)
+    assert [e["data"]["down"] for e in computer.events] == [True, False]
 
 
 def test_a_permanent_machine_comes_back_after_a_slow_shutdown(live: Hub, computer: Computer) -> None:

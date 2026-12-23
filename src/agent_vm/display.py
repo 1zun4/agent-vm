@@ -16,7 +16,7 @@ from PIL import Image
 from .core import Vm
 from .input import SHIFTED, controls, qcode
 from .screen import check_size, paint, strips
-from .ui import capture_desktop, paste_text, type_letter
+from .ui import GuestInput, capture_desktop, paste_text
 
 RAW, DESKTOP_SIZE, LED_STATE = 0, -223, -261
 LEFT, RIGHT, WHEEL_UP, WHEEL_DOWN = 1, 4, 8, 16
@@ -33,6 +33,7 @@ QCODES: dict[int, str] = {
     0xFFE4: "ctrl_r", 0xFFE2: "shift_r", 0xFFEA: "alt_r", 0xFFEC: "meta_r",
 }
 MOUSE = {LEFT: "left", RIGHT: "right", WHEEL_UP: "wheel-up", WHEEL_DOWN: "wheel-down"}
+PATIENCE = 20
 
 
 class Display:
@@ -55,6 +56,10 @@ class Display:
     @property
     def closed(self) -> bool:
         return self.connection.done()
+
+    def close(self) -> None:
+        """Let go of the VM once the last viewer left."""
+        self.connection.cancel()
 
     async def connect(self) -> None:
         """Keep `frame` current until the VM stops."""
@@ -193,6 +198,17 @@ class VncDisplay(Display):
             self.writer.write(message)
 
 
+def switch(events: list[dict[str, Any]]) -> tuple[str, bool]:
+    """Return the key or button that input events are about and whether it goes down, or an empty name for a move or letter.
+
+    @agent claude-opus-5-6
+    """
+    kind, data = events[0]["type"], events[0]["data"]
+    if kind == "key":
+        return data["key"]["data"], data["down"]
+    return (data["button"], data["down"]) if kind == "btn" else ("", False)
+
+
 class GuestDisplay(Display):
     """The screen of a permanent machine, pictured from inside.
 
@@ -205,29 +221,40 @@ class GuestDisplay(Display):
     def __init__(self, vm: Vm):
         self.inputs: asyncio.Queue[list[dict[str, Any]] | tuple[str, asyncio.Future[bool]] | None] = asyncio.Queue()
         self.buttons = 0
+        self.held: set[str] = set()
+        self.sending = asyncio.create_task(self.send_inputs())
         super().__init__(vm)
 
+    def close(self) -> None:
+        super().close()
+        self.inputs.put_nowait(None)
+
     async def connect(self) -> None:
-        self.sending = asyncio.create_task(self.send_inputs())
-        before = b""
+        """Take one picture after another, and give up when each one failed for `PATIENCE` seconds.
+
+        Until then the network may only be gone for a moment, or Windows shows a prompt nobody can see from here.
+        """
+        before, failing = b"", 0.0
         try:
             while True:
                 started = time.monotonic()
                 try:
                     jpeg = await asyncio.to_thread(capture_desktop, self.vm, jpeg=True)
-                except (OSError, RuntimeError, ValueError, SystemExit):
-                    if not await asyncio.to_thread(self.vm.running):
+                    if jpeg != before:
+                        with Image.open(io.BytesIO(jpeg)) as image:
+                            self.size = image.size
+                        self.show(jpeg)
+                    before, failing, pause = jpeg, 0.0, max(0.05, 0.2 - (time.monotonic() - started))
+                except (OSError, RuntimeError, ValueError, SystemExit) as error:
+                    failing = failing or time.monotonic()
+                    if self.vm.unit and not await asyncio.to_thread(self.vm.running):
                         return
-                    await asyncio.sleep(1)
-                    continue
-                if jpeg != before:
-                    before = jpeg
-                    with Image.open(io.BytesIO(jpeg)) as image:
-                        self.size = image.size
-                    self.show(jpeg)
-                await asyncio.sleep(max(0.05, 0.2 - (time.monotonic() - started)))
+                    if time.monotonic() - failing > PATIENCE:
+                        self.trouble = f"{self.vm.label} gives no picture: {str(error).removeprefix('agent-vm: ')}"
+                        return
+                    pause = 1
+                await asyncio.sleep(pause)
         finally:
-            self.inputs.put_nowait(None)
             self.changed.set()
 
     def pointer(self, buttons: int, x: float, y: float) -> None:
@@ -248,7 +275,7 @@ class GuestDisplay(Display):
     async def type(self, text: str) -> bool:
         if self.vm.os != "windows":
             return await super().type(text)
-        if len(text) == 1 and text != "\n":
+        if len(text) == 1 and text != "\n" and ord(text) < 0x10000:
             self.inputs.put_nowait([{"type": "letter", "data": text}])
             return True
         pasted = asyncio.get_running_loop().create_future()
@@ -259,7 +286,8 @@ class GuestDisplay(Display):
     async def send_inputs(self) -> None:
         """Pass input on in the order it came in: events in one go, and text pasted between them.
 
-        It ends with the None after the last input, so the keys a viewer held when it left are still released.
+        It ends with the None after the last viewer's input, so the keys that one held are still released, also when the
+        picture ended before.
         """
         while True:
             batch = [await self.inputs.get()]
@@ -285,22 +313,45 @@ class GuestDisplay(Display):
         """Pass events on, but no move to where the pointer is already.
 
         The helper in Windows spaces them itself. QEMU does not: there a button stays down for 60 ms, because games look at
-        it once per frame, and the wheel's notches stay apart.
+        it once per frame, and the wheel's notches stay apart. Only the helper can type a letter, and it takes a while for
+        each request, so what follows a letter goes along.
         """
         place = None
         with controls(self.vm) as channel:
-            for events in batch:
+            while batch:
+                if batch[0][0]["type"] == "letter" and not self.vm.ssh:
+                    count, place = self.along(batch), None
+                    with GuestInput(self.vm) as helper:
+                        for events in batch[:count]:
+                            helper.call("input-send-event", events=events)
+                    batch = batch[count:]
+                    continue
+                events, *batch = batch
                 if events == place:
                     continue
                 kind, data = events[0]["type"], events[0]["data"]
                 if kind == "abs":
                     place = events
-                if kind == "letter" and not self.vm.ssh:
-                    type_letter(self.vm, data)
-                    continue
                 channel.call("input-send-event", events=events)
-                if kind == "btn" and data["down"] and not self.vm.ssh:
+                name, down = switch(events)
+                (self.held.add if down else self.held.discard)(name)
+                if kind == "btn" and down and not self.vm.ssh:
                     time.sleep(0.01 if data["button"].startswith("wheel") else 0.06)
+
+    def along(self, batch: list[list[dict[str, Any]]]) -> int:
+        """Return how many events the helper gets with the letter in front: up to where none of their keys is down any more.
+
+        QEMU ignores the release of a key it did not press, and nobody else releases one that it did.
+        """
+        count, pressed = 1, set()
+        for number, events in enumerate(batch[1:], 2):
+            name, down = switch(events)
+            if name in self.held:
+                break
+            (pressed.add if down else pressed.discard)(name)
+            if not pressed:
+                count = number
+        return count
 
 
 DISPLAYS: dict[str, Display] = {}
@@ -324,6 +375,6 @@ def watching(vm: Vm) -> Iterator[Display]:
     finally:
         display.viewers -= 1
         if not display.viewers:
-            display.connection.cancel()
+            display.close()
             if DISPLAYS.get(vm.name) is display:
                 del DISPLAYS[vm.name]
