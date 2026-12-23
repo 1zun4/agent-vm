@@ -546,7 +546,7 @@ def _cmd_hub(args: argparse.Namespace) -> int:
     """
     from .hub import serve
 
-    serve(args.host, args.port)
+    serve(args.host, args.port, args.socket)
     return 0
 
 
@@ -568,6 +568,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("hub", help="serve VMs to T3 Code's Device panel; needs AGENT_VM_HUB_TOKEN")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=4717)
+    p.add_argument("--socket", metavar="PATH", help="listen on a Unix socket instead of a port")
     p.set_defaults(handler=_cmd_hub)
     sub.add_parser("list", help="list golden images, snapshots, and VMs").set_defaults(handler=_cmd_list)
 

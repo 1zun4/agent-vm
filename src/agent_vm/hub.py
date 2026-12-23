@@ -668,8 +668,8 @@ def application(token: str) -> ASGIApp:
     return BearerToken(app, token)
 
 
-def serve(host: str, port: int) -> None:
-    """Run the hub until it is stopped. Its VMs keep running without it.
+def serve(host: str, port: int, socket: str | None = None) -> None:
+    """Run the hub until it is stopped, on a TCP port or on a Unix socket. Its VMs keep running without it.
 
     @agent claude-opus-5-6
     """
@@ -677,4 +677,4 @@ def serve(host: str, port: int) -> None:
     if len(token) < 32:
         core.die("set AGENT_VM_HUB_TOKEN to at least 32 characters")
     threading.Thread(target=Guard().run, daemon=True).start()
-    uvicorn.run(application(token), host=host, port=port, access_log=False, timeout_graceful_shutdown=2)
+    uvicorn.run(application(token), host=host, port=port, uds=socket, access_log=False, timeout_graceful_shutdown=2)

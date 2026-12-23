@@ -9,6 +9,7 @@ import socket
 import socketserver
 import struct
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -787,6 +788,37 @@ def test_a_screen_too_large_to_hold_is_not_read(live: Hub) -> None:
     with pytest.raises(RuntimeError, match="8192x7168 is too large"):
         vnc_capture_image(live.screen.server_address[1])
     assert live.booted() == ["linux-1"]
+
+
+def test_a_unix_socket_serves_the_hub_without_a_port(tmp_path: Path) -> None:
+    """Verify `agent-vm hub --socket` answers on the socket alone, for requests and WebSockets, and wants the token.
+
+    @agent claude-opus-5-6
+    """
+    path = tmp_path / "hub.sock"
+    environment = {**os.environ, "AGENT_VM_HOME": str(tmp_path), "AGENT_VM_HUB_TOKEN": TOKEN}
+    served = subprocess.Popen([sys.executable, "-m", "agent_vm.cli", "hub", "--socket", str(path)], env=environment)
+
+    def ask(target: str, *headers: str) -> bytes:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(5)
+            client.connect(str(path))
+            client.sendall("\r\n".join([f"GET {target} HTTP/1.1", "Host: hub", *headers, "", ""]).encode())
+            return client.recv(4096)
+
+    try:
+        wait_until(path.is_socket)
+        known = f"Authorization: Bearer {TOKEN}"
+        assert ask("/api/devices", known).startswith(b"HTTP/1.1 200")
+        assert ask("/api/devices").startswith(b"HTTP/1.1 401")
+        upgrade = ("Connection: Upgrade", "Upgrade: websocket", "Sec-WebSocket-Version: 13", "Sec-WebSocket-Key: " + "A" * 22 + "==")
+        assert ask("/vendor/serve-sim/helper/ws?device=x", known, *upgrade).startswith(b"HTTP/1.1 101")
+        inodes = {link.readlink().name for link in Path(f"/proc/{served.pid}/fd").iterdir() if link.is_symlink()}
+        listening = [line.split()[9] for line in Path("/proc/net/tcp").read_text().splitlines()[1:] if line.split()[3] == "0A"]
+        assert not inodes & {f"socket:[{inode}]" for inode in listening}
+    finally:
+        served.terminate()
+        served.wait(10)
 
 
 def test_nothing_answers_without_the_token(live: Hub) -> None:

@@ -145,5 +145,5 @@ agent-vm snapshot restore installed w1
 agent-vm watch w1 --every 1 --seconds 15 --gif demo.gif --badge 'Windows 11'
 agent-vm run --os windows --desktop --copy src.tar='C:\ci\src.tar' -- 'tar -xf C:\ci\src.tar -C C:\ci; ...'
 agent-vm down w1
-AGENT_VM_HUB_TOKEN=... agent-vm hub [--host 127.0.0.1] [--port 4717]
+AGENT_VM_HUB_TOKEN=... agent-vm hub [--host 127.0.0.1] [--port 4717 | --socket PATH]
 ```
