@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -703,6 +704,26 @@ def test_a_vm_whose_starter_dies_is_seen_or_swept(monkeypatch: pytest.MonkeyPatc
     assert (live.home / "runs" / "linux-2" / "storage").exists()
     core.sweep_stopped()
     assert not (live.home / "runs" / "linux-2").exists()
+
+
+def test_a_folder_that_lost_its_state_is_left_alone(live: Hub) -> None:
+    """Verify the cleanup before a start, a start and a stop keep the disk of a machine whose state leads nowhere for a while.
+
+    @agent claude-opus-5-6
+    """
+    own = live.home / "own"
+    own.mkdir()
+    (own / "disk.raw").write_text("mine")
+    (own / "state.json").symlink_to(live.home / "moved.json")
+    (live.home / "runs").mkdir()
+    (live.home / "runs" / "desk").symlink_to(own)
+    assert live.boot("new-linux") == {"ok": True, "id": "linux-1"}
+    for act in (lambda: core.up_vm("desk", os_name="linux"), lambda: core.down_vm("desk"), lambda: core.discard("desk")):
+        with contextlib.suppress(SystemExit):
+            act()
+        assert (own / "disk.raw").read_text() == "mine"
+    with pytest.raises(SystemExit, match="desk has files but no state.json"):
+        core.down_vm("desk")
 
 
 def test_a_silent_runtime_is_no_reason_to_delete_a_vm(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:

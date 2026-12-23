@@ -438,8 +438,8 @@ class Vm:
 
     @property
     def disposable(self) -> bool:
-        """Whether the VM goes away with its disk when it stops."""
-        return not (self.external or self.state.get("keep") or self.name.startswith("build-"))
+        """Whether the VM goes away with its disk when it stops. A folder without a state is no VM."""
+        return bool(self.state) and not (self.external or self.state.get("keep") or self.name.startswith("build-"))
 
     @property
     def user(self) -> str:
@@ -480,7 +480,8 @@ class Vm:
     def changing(self) -> Iterator[None]:
         """Have the VM's disk and container alone while it is started, stopped, saved, restored or deleted.
 
-        A folder without a state is no VM, so what a failed start left there goes away.
+        A folder without a state is no VM, so what a failed start left there goes away. Files that were there before may be
+        somebody's own machine whose state is missing for a moment, such as a link that leads nowhere: those stay.
         """
         (self.dir / "ctl").mkdir(parents=True, exist_ok=True)
         try:
@@ -488,6 +489,8 @@ class Vm:
         except (TimeoutError, FileNotFoundError):
             die(f"{self.name} is being started, stopped, saved or restored; try again in a moment")
         with lock:
+            if not self.state and not self.name.startswith("build-") and any(p.name != "ctl" for p in self.dir.iterdir()):
+                die(f"{self.dir} has files but no state.json; restore that file or move the folder away")
             try:
                 yield
             finally:
