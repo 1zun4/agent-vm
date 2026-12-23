@@ -669,12 +669,16 @@ def test_a_shutdown_ends_when_there_is_no_time_left(monkeypatch: pytest.MonkeyPa
 def test_an_interrupted_or_impossible_copy_leaves_no_disk(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Verify a disk is complete or absent, the old one survives a failure, and a full file system is refused first.
 
+    A golden image that is only linked is copied too, or the VM would write into it.
+
     @agent claude-opus-5-6
     """
     source, target = tmp_path / "golden", tmp_path / "storage"
-    source.mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    source.symlink_to(tmp_path / "elsewhere")
     (source / "data.img").write_bytes(b"new" * 5000)
     core.clone_dir(source, target)
+    assert not target.is_symlink()
     (target / "data.img").write_bytes(b"old")
     run = subprocess.run
 

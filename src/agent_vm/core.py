@@ -306,13 +306,14 @@ def ensure_disk(path: Path, needed: int = 0) -> None:
 def clone_dir(src: Path, dst: Path) -> bool:
     """Clone a VM storage directory using instant CoW reflinks when supported, falling back to sparse copy.
 
-    `dst` appears once it is complete, so a copy that fails never leaves half a disk under its name.
+    `dst` appears once it is complete, so a copy that fails never leaves half a disk under its name. A linked `src` is
+    copied as well: a VM with a copy of the link would write into the golden image itself.
     Returns True if reflink CoW was used, False if a fallback copy was performed.
 
     @agent gemini-4-neon
     @agent claude-opus-5-6
     """
-    part = dst.with_name(dst.name + ".part")
+    src, part = src.resolve(), dst.with_name(dst.name + ".part")
     shutil.rmtree(part, ignore_errors=True)
     dst.parent.mkdir(parents=True, exist_ok=True)
     ensure_disk(dst.parent)
