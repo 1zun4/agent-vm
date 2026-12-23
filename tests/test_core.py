@@ -369,54 +369,90 @@ def test_unit_vm_screen_is_captured_in_the_guest(monkeypatch: pytest.MonkeyPatch
     assert screen.SIZES.pop("desk") == (64, 36)
 
 
-def test_ssh_vm_speaks_the_guest_agent_protocol(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Verify a VM on another host runs commands over one reused SSH channel and is never started or stopped.
+def far_machine(monkeypatch: pytest.MonkeyPatch, home: Path, answers: dict[str, Any]) -> tuple[core.Vm, list[str]]:
+    """Return a Windows machine on another host and what it is asked. An answer is a reply or a function that returns one.
 
     @agent claude-opus-5-6
     """
-    monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
-    run_dir = tmp_path / "runs" / "far"
-    run_dir.mkdir(parents=True)
-    (run_dir / "state.json").write_text(json.dumps({"os": "windows", "ssh": "Ada@far", "user": "Ada"}))
-    connections = 0
+    asked: list[str] = []
 
     def fake_connect(target: str) -> socket.socket:
-        nonlocal connections
-        assert target == "Ada@far"
-        connections += 1
+        asked.append(f"connected to {target}")
         ours, theirs = socket.socketpair()
 
         def serve() -> None:
             with theirs, theirs.makefile("rw") as stream:
-                replies = {
-                    "guest-ping": {},
-                    "guest-exec": {"pid": 7},
-                    "guest-exec-status": {"exited": True, "exitcode": 3, "out-data": base64.b64encode(b"hi").decode()},
-                }
                 stream.write('{"return":{}}\n')
                 stream.flush()
                 for line in stream:
-                    name = json.loads(line)["execute"]
-                    reply = {"return": replies[name]} if name in replies else {"error": {"desc": "nope"}}
-                    stream.write(json.dumps(reply) + "\n")
+                    asked.append(name := json.loads(line)["execute"])
+                    answer = answers.get(name)
+                    answer = answer() if callable(answer) else answer
+                    stream.write(json.dumps({"error": {"desc": "nope"}} if answer is None else {"return": answer}) + "\n")
                     stream.flush()
 
         threading.Thread(target=serve, daemon=True).start()
         return ours
 
+    monkeypatch.setenv("AGENT_VM_HOME", str(home))
     monkeypatch.setattr(core.remote, "connect", fake_connect)
     monkeypatch.setattr(core, "REMOTE_CHANNELS", {})
     vm = core.Vm("far")
+    vm.state = {"os": "windows", "ssh": "Ada@far", "user": "Ada"}
+    vm.save()
+    return vm, asked
+
+
+def test_ssh_vm_speaks_the_guest_agent_protocol(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify a VM on another host runs commands over one reused SSH channel and is never started or stopped.
+
+    @agent claude-opus-5-6
+    """
+    ended = {"exited": True, "exitcode": 3, "out-data": base64.b64encode(b"hi").decode()}
+    answers = {"guest-ping": {}, "guest-exec": {"pid": 7}, "guest-exec-status": ended}
+    vm, asked = far_machine(monkeypatch, tmp_path, answers)
     assert vm.running()
     assert core.guest_exec(vm, "exit 3", capture=True) == (3, "hi")
     assert core.read_guest(vm, "C:\\missing") is None
     assert core.format_view(vm) == "far (windows): ssh Ada@far"
-    assert connections == 1
+    assert asked.count("connected to Ada@far") == 1
     for blocked in (lambda: core.up_vm("far"), lambda: core.down_vm("far")):
         with pytest.raises(SystemExit):
             blocked()
     core.sweep_stopped()
-    assert run_dir.exists()
+    assert vm.dir.exists()
+
+
+def test_a_long_command_or_copy_leaves_the_machine_to_others(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify its picture, input and state still get through, which share one connection with every command and copy.
+
+    @agent claude-opus-5-6
+    """
+    seen = threading.Event()
+
+    def status() -> dict[str, Any]:
+        return {"exited": seen.is_set(), "exitcode": 0}
+
+    def write() -> dict[str, Any]:
+        time.sleep(0.05)
+        return {}
+
+    answers = {"guest-ping": {}, "guest-exec": {"pid": 7}, "guest-exec-status": status}
+    files = {"guest-file-open": 1, "guest-file-write": write, "guest-file-close": {}}
+    vm, asked = far_machine(monkeypatch, tmp_path, {**answers, **files})
+    installer = tmp_path / "setup.exe"
+    installer.write_bytes(b"x" * (2 << 20))
+    for work in (lambda: core.guest_exec(vm, "build", timeout=5), lambda: core.copy_in(vm, str(installer), "setup.exe")):
+        seen.clear()
+        asked.clear()
+        working = threading.Thread(target=work)
+        working.start()
+        while not {"guest-exec-status", "guest-file-write"} & set(asked):
+            time.sleep(0.01)
+        assert vm.running() and working.is_alive()
+        seen.set()
+        working.join()
+    assert asked.index("guest-ping") < len(asked) - 1 - asked[::-1].index("guest-file-write")
 
 
 def test_a_shared_channel_has_one_user_at_a_time() -> None:

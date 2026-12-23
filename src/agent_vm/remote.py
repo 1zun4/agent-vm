@@ -32,6 +32,7 @@ function Invoke-Agent($name, $a) {
         }
         'guest-exec-status' {
             $j = $procs[[int]$a.pid]
+            if (-not $j) { throw "no command $($a.pid): the connection to it was lost" }
             if (-not $j.p.HasExited) { return @{ exited = $false } }
             [void]$j.ot.Wait(2000); [void]$j.et.Wait(2000); $procs.Remove([int]$a.pid)
             return @{ exited = $true; exitcode = $j.p.ExitCode

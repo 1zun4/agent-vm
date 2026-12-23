@@ -780,6 +780,8 @@ class Channel:
     @agent claude-opus-5-6
     """
 
+    piece = 1 << 20
+
     def __init__(self, path: Path | socket.socket, timeout: float = 30):
         self.sock = connect_unix(path, timeout) if isinstance(path, Path) else path
         self.buf = b""
@@ -822,6 +824,9 @@ class Channel:
         if lock is not None:
             lock.close()
 
+    def share(self) -> None:
+        """Let others have their turn between two calls of a long copy, where that takes no new connection."""
+
     def __enter__(self) -> Self:
         return self
 
@@ -835,12 +840,17 @@ REMOTE_CHANNELS: dict[str, SshChannel] = {}
 class SshChannel(Channel):
     """Guest agent channel over SSH that stays open between uses and reconnects after a failure.
 
+    It copies files in small pieces, because the network can be slow and others wait for each one.
+
     @agent claude-opus-5-6
     """
+
+    piece = 1 << 18
 
     def __init__(self, vm: Vm):
         super().__init__(remote.connect(str(vm.ssh)))
         self.name = vm.name
+        self.path = vm.dir / "ctl" / "qga.lock"
         self.sock.settimeout(20)
         self.read()
 
@@ -849,6 +859,11 @@ class SshChannel(Channel):
             REMOTE_CHANNELS.pop(self.name, None)
             self.sock.close()
         self.release()
+
+    def share(self) -> None:
+        self.release()
+        time.sleep(0.01)
+        self.lock = take_lock(self.path, math.inf)
 
 
 def ssh_agent(vm: Vm, timeout: float) -> SshChannel:
@@ -1139,6 +1154,8 @@ def guest_exec(
 ) -> int | tuple[int, str]:
     """Execute a command in the guest via SSH (macOS) or QGA (Windows/Linux).
 
+    While it runs, the guest agent stays free for others: a permanent machine's picture and input come through it too.
+
     @agent gemini-4-neon
     @agent claude-opus-5-6
     """
@@ -1158,21 +1175,23 @@ def guest_exec(
             return (124, "") if capture else 124
 
     path, args = guest_command(vm, command, detach=detach, user=user, cwd=cwd)
-    with qga(vm) as ch:
-        pid = ch.call("guest-exec", path=path, arg=args, **{"capture-output": True})["pid"]
-        deadline = time.time() + timeout if timeout else None
-        while True:
+    with vm.in_use():
+        with qga(vm) as ch:
+            pid = ch.call("guest-exec", path=path, arg=args, **{"capture-output": True})["pid"]
             status = ch.call("guest-exec-status", pid=pid)
-            if status.get("exited"):
-                break
-            if deadline and time.time() > deadline:
+        deadline = time.time() + timeout if timeout else math.inf
+        while not status.get("exited") and time.time() < deadline:
+            time.sleep(0.25)
+            with qga(vm) as ch:
+                status = ch.call("guest-exec-status", pid=pid)
+        if not status.get("exited"):
+            with qga(vm) as ch:
                 if vm.os == "windows":
                     ch.call("guest-exec", path="taskkill.exe", arg=["/PID", str(pid), "/T", "/F"])
                 else:
                     ch.call("guest-exec", path="/bin/sh", arg=["-c", f"pkill -9 -P {pid}; kill -9 {pid}"])
-                print(f"agent-vm: timed out after {timeout} s; killed the command", file=sys.stderr)
-                return (124, f"timed out after {timeout} s") if capture else 124
-            time.sleep(0.25)
+            print(f"agent-vm: timed out after {timeout} s; killed the command", file=sys.stderr)
+            return (124, f"timed out after {timeout} s") if capture else 124
 
     out = base64.b64decode(status.get("out-data", ""))
     err = base64.b64decode(status.get("err-data", ""))
@@ -1314,8 +1333,9 @@ def copy_in(vm: Vm, src: str, dest: str) -> None:
         handle = ch.call("guest-file-open", path=dest, mode="wb")
         try:
             with open(src_path, "rb") as f:
-                while chunk := f.read(1 << 20):
+                while chunk := f.read(ch.piece):
                     ch.call("guest-file-write", handle=handle, **{"buf-b64": base64.b64encode(chunk).decode()})
+                    ch.share()
         finally:
             ch.call("guest-file-close", handle=handle)
 
@@ -1335,10 +1355,11 @@ def copy_out(vm: Vm, src: str, dest: str) -> None:
         try:
             with open(dest_path, "wb") as f:
                 while True:
-                    part = ch.call("guest-file-read", handle=handle, count=1 << 20)
+                    part = ch.call("guest-file-read", handle=handle, count=ch.piece)
                     f.write(base64.b64decode(part.get("buf-b64", "")))
                     if part.get("eof"):
                         break
+                    ch.share()
         finally:
             ch.call("guest-file-close", handle=handle)
 
