@@ -455,6 +455,20 @@ def test_a_long_command_or_copy_leaves_the_machine_to_others(monkeypatch: pytest
     assert asked.index("guest-ping") < len(asked) - 1 - asked[::-1].index("guest-file-write")
 
 
+def test_looks_at_a_machine_that_is_off_do_not_pile_up(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify a look gives up while an earlier one still tries to connect, so a hub gets no thread more with each list.
+
+    @agent claude-opus-5-6
+    """
+    vm, asked = far_machine(monkeypatch, tmp_path, {})
+    monkeypatch.setattr(core, "take_lock", lambda path, patience, take=core.take_lock: take(path, patience / 20))
+    (vm.dir / "ctl").mkdir()
+    with (vm.dir / "ctl" / "qga.lock").open("w") as connecting:
+        fcntl.flock(connecting, fcntl.LOCK_EX)
+        assert not vm.running()
+    assert not asked
+
+
 def test_a_shared_channel_has_one_user_at_a_time() -> None:
     """Verify the next thread keeps its lock when it gets the channel at the very moment the last one lets go.
 

@@ -866,14 +866,13 @@ class SshChannel(Channel):
         self.lock = take_lock(self.path, math.inf)
 
 
-def ssh_agent(vm: Vm, timeout: float) -> SshChannel:
+def ssh_agent(vm: Vm, timeout: float, patience: float) -> SshChannel:
     """Return the exclusively locked guest agent channel of a machine reached over SSH.
 
     @agent claude-opus-5-6
     """
     (vm.dir / "ctl").mkdir(parents=True, exist_ok=True)
-    lock = (vm.dir / "ctl" / "qga.lock").open("w")
-    fcntl.flock(lock, fcntl.LOCK_EX)
+    lock = take_lock(vm.dir / "ctl" / "qga.lock", patience)
     try:
         ch = REMOTE_CHANNELS.get(vm.name) or REMOTE_CHANNELS.setdefault(vm.name, SshChannel(vm))
     except Exception:
@@ -911,7 +910,7 @@ def qga(vm: Vm, timeout: float = 30, patience: float = math.inf) -> Channel:
     @agent claude-opus-5-6
     """
     if vm.ssh:
-        return ssh_agent(vm, timeout)
+        return ssh_agent(vm, timeout, patience)
     lock = take_lock(vm.dir / "ctl" / "qga.lock", patience)
     try:
         ch = Channel(vm.socket("qga"), timeout=timeout)
@@ -1012,7 +1011,7 @@ def guest_ready(vm: Vm) -> bool:
         except subprocess.TimeoutExpired:
             return False
     try:
-        with qga(vm, timeout=5) as ch:
+        with qga(vm, timeout=5, patience=4) as ch:
             ch.call("guest-ping")
         return True
     except (OSError, RuntimeError, ConnectionError, ValueError):
