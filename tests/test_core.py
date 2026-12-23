@@ -139,6 +139,22 @@ def test_semantic_actions_and_set_value() -> None:
     ui.clear_snapshot(vm.name)
 
 
+def test_windows_gets_an_index_with_its_snapshot() -> None:
+    """Verify the helper can refuse an index of a tree that somebody else's look replaced meanwhile.
+
+    @agent claude-opus-5-6
+    """
+    vm = core.Vm("desk")
+    vm.state = {"os": "windows"}
+    save = {"id": 7, "x": 50, "y": 60, "role": "button", "name": "Save", "actions": ["invoke"]}
+    with mock.patch("agent_vm.ui._windows_rpc", side_effect=[{"ok": True, "tree": "t1", "elements": [save]}, {"ok": True}, {"ok": True}]) as rpc:
+        ui.snapshot_ui(vm)
+        ui.perform_action(vm, element_index=7)
+        ui.set_element_value(vm, "x", element_index=7)
+    assert [call.args[1]["tree"] for call in rpc.call_args_list[1:]] == ["t1", "t1"]
+    ui.clear_snapshot(vm.name)
+
+
 def test_doctor_json_schema() -> None:
     """Verify structured doctor_data and doctor_report(as_json=True) output valid JSON with expected keys.
 
