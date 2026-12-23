@@ -420,6 +420,7 @@ while (((Get-Date) - $used).TotalMinutes -lt 10) {
     }
     Start-Sleep -Milliseconds 25
 }
+Get-ChildItem $dir | Where-Object Name -notlike "req-*" | Remove-Item
 """
 
 LINUX_UI_HELPER = r'''
