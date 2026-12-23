@@ -25,22 +25,22 @@ LAST_THUMB: dict[str, Image.Image] = {}
 MAX_FRAMES = 200
 
 
-def check_size(width: int, height: int) -> None:
-    """Refuse a screen above 4096x2304 pixels: the guest chooses its size, and this process holds several copies of it.
+def check_size(width: int, height: int, most: int = 4096 * 2304) -> None:
+    """Refuse a screen of more pixels: the guest chooses its size, and this process holds several copies of it.
 
     @agent claude-opus-5-6
     """
-    if width * height > 4096 * 2304:
+    if width * height > most:
         raise RuntimeError(f"its screen of {width}x{height} is too large to show")
 
 
-def load_image(source: Path | io.BytesIO) -> Image.Image:
+def load_image(source: Path | io.BytesIO, most: int = 4096 * 2304) -> Image.Image:
     """Open a picture of a guest's screen as RGB.
 
     @agent claude-opus-5-6
     """
     with Image.open(source) as image:
-        check_size(*image.size)
+        check_size(*image.size, most)
         return image.convert("RGB")
 
 
@@ -125,13 +125,14 @@ def vnc_capture_image(port: int) -> Image.Image:
 def capture_image(vm: Vm) -> Image.Image:
     """Capture the current VM screen as a Pillow RGB Image (QMP PPM/PNG with VNC fallback).
 
-    External VMs render into a GL window, a passed-through GPU or on another host, so the guest captures those.
+    External VMs render into a GL window, a passed-through GPU or on another host, so the guest captures those. They are
+    somebody's own computer, whose monitor may have up to 8K.
 
     @agent gemini-4-neon
     @agent claude-opus-5-6
     """
     if vm.external:
-        img = load_image(io.BytesIO(capture_desktop(vm)))
+        img = load_image(io.BytesIO(capture_desktop(vm)), most=7680 * 4320)
         SIZES[vm.name] = img.size
         return img
     stamp = f"{os.getpid()}-{time.time_ns()}"

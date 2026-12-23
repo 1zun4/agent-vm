@@ -355,18 +355,18 @@ def test_unit_vm_is_started_stopped_and_never_deleted(monkeypatch: pytest.Monkey
 
 
 def test_unit_vm_screen_is_captured_in_the_guest(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Verify unit VMs are captured through the guest helper instead of QMP or VNC.
+    """Verify unit VMs are captured through the guest helper instead of QMP or VNC, on a 5K monitor too.
 
     @agent claude-opus-5-6
     """
     png = tmp_path / "screen.png"
-    Image.new("RGB", (64, 36), "red").save(png)
+    Image.new("RGB", (5120, 2880), "red").save(png)
     vm = mock.Mock(unit="desk.service")
     vm.name = "desk"
     monkeypatch.setattr(screen, "capture_desktop", lambda _: png.read_bytes())
     monkeypatch.setattr(screen, "qmp", mock.Mock(side_effect=AssertionError("QMP cannot read this display")))
-    assert screen.capture_image(vm).size == (64, 36)
-    assert screen.SIZES.pop("desk") == (64, 36)
+    assert screen.capture_image(vm).size == (5120, 2880)
+    assert screen.SIZES.pop("desk") == (5120, 2880)
 
 
 def test_ssh_vm_speaks_the_guest_agent_protocol(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

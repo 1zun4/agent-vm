@@ -1,0 +1,13 @@
+{
+  "date": "2026-12-23",
+  "change": "fix: screenshots of 5k monitors",
+  "tool": "claude-code",
+  "models": [
+    {
+      "model": "claude-opus-5-6",
+      "provider": "anthropic",
+      "tokens": { "input": 2, "cachedInput": 532157, "cacheWrite": 1623, "output": 529 },
+      "usd": 0.13
+    }
+  ]
+}
