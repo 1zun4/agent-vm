@@ -76,20 +76,9 @@ public static class Win32Focus {
         mouse_event(down ? flag : flag << 1, 0, 0, 0, UIntPtr.Zero);
     }
     public static void Key(int key, bool down) {
-        bool extended = (key >= 0x21 && key <= 0x28) || key == 0x2D || key == 0x2E || key == 0x5B;
+        bool extended = (key >= 0x21 && key <= 0x28) || key == 0x2D || key == 0x2E || (key >= 0x5B && key <= 0x5D)
+            || key == 0x6F || key == 0x90 || key == 0xA3 || key == 0xA5;
         keybd_event((byte)key, (byte)MapVirtualKey((uint)key, 0), (extended ? 1u : 0u) | (down ? 0u : 2u), UIntPtr.Zero);
-    }
-    [StructLayout(LayoutKind.Explicit, Size = 40)] struct Stroke {
-        [FieldOffset(0)] public uint Type; [FieldOffset(10)] public ushort Char; [FieldOffset(12)] public uint Flags;
-    }
-    [DllImport("user32.dll")] static extern uint SendInput(uint count, Stroke[] strokes, int size);
-    public static void Type(string text) {
-        foreach (char c in text) {
-            if (c == '\n' || c == '\t') { int key = c == '\n' ? 0x0D : 0x09; Key(key, true); Key(key, false); continue; }
-            Stroke[] strokes = new Stroke[2];
-            for (int i = 0; i < 2; i++) { strokes[i].Type = 1; strokes[i].Char = c; strokes[i].Flags = i == 0 ? 4u : 6u; }
-            SendInput(2, strokes, 40);
-        }
     }
     public static void Focus(long hwndVal) {
         IntPtr h = new IntPtr(hwndVal);
@@ -363,6 +352,15 @@ function Handle-Input($req) {
     return @{ ok = $true }
 }
 
+function Handle-Paste($req) {
+    $data = New-Object System.Windows.Forms.DataObject
+    $data.SetText([string]$req.text, "UnicodeText")
+    $data.SetData("ExcludeClipboardContentFromMonitorProcessing", $true)
+    [System.Windows.Forms.Clipboard]::SetDataObject($data, $true, 10, 50)
+    $ctrlV = @{ key = 0x11; down = $true }, @{ key = 0x56; down = $true }, @{ key = 0x56; down = $false }, @{ key = 0x11; down = $false }
+    return Handle-Input @{ events = $ctrlV }
+}
+
 function Handle-Screenshot($req) {
     $path = "$dir\screen-$([guid]::NewGuid().ToString('N')).$(if ($req.jpeg) { 'jpg' } else { 'png' })"
     $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -408,9 +406,8 @@ while (((Get-Date) - $used).TotalMinutes -lt 10) {
                 $res = Handle-Screenshot $reqObj
             } elseif ($op -eq "input") {
                 $res = Handle-Input $reqObj
-            } elseif ($op -eq "type") {
-                [Win32Focus]::Type([string]$reqObj.text)
-                $res = @{ ok = $true }
+            } elseif ($op -eq "paste") {
+                $res = Handle-Paste $reqObj
             } else {
                 $res = Handle-Tree $reqObj
             }
@@ -974,14 +971,16 @@ def capture_desktop(vm: Vm, jpeg: bool = False) -> bytes:
     return data
 
 
-def type_text(vm: Vm, text: str) -> None:
-    """Type any text into the focused Windows control, whatever the keyboard layout is.
+def paste_text(vm: Vm, text: str) -> None:
+    """Paste any text into the focused Windows control. It stays in the clipboard, but out of the clipboard's history.
+
+    Injecting it as characters is no choice: Windows' new Notepad shows a fast row of them as copies of the last one.
 
     @agent claude-opus-5-6
     """
-    res = _windows_rpc(vm, {"op": "type", "text": text.replace("\r\n", "\n")})
+    res = _windows_rpc(vm, {"op": "paste", "text": text.replace("\r\n", "\n").replace("\n", "\r\n")})
     if not res.get("ok"):
-        die(f"typing failed: {res.get('error', 'no answer')}")
+        die(f"pasting failed: {res.get('error', 'no answer')}")
 
 
 class GuestInput:

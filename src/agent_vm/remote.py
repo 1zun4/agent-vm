@@ -73,6 +73,9 @@ VIRTUAL_KEYS: dict[str, int] = {
     "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28, "print": 0x2C, "insert": 0x2D, "delete": 0x2E,
     "meta_l": 0x5B, "semicolon": 0xBA, "equal": 0xBB, "comma": 0xBC, "minus": 0xBD, "dot": 0xBE, "slash": 0xBF,
     "grave_accent": 0xC0, "bracket_left": 0xDB, "backslash": 0xDC, "bracket_right": 0xDD, "apostrophe": 0xDE,
+    "meta_r": 0x5C, "menu": 0x5D, "num_lock": 0x90, "scroll_lock": 0x91, "shift_r": 0xA1, "ctrl_r": 0xA3, "alt_r": 0xA5,
+    "kp_multiply": 0x6A, "kp_add": 0x6B, "kp_subtract": 0x6D, "kp_decimal": 0x6E, "kp_divide": 0x6F, "kp_enter": 0x0D,
+    **{f"kp_{n}": 0x60 + n for n in range(10)},
     **{f"f{n}": 0x6F + n for n in range(1, 13)},
 }
 
@@ -121,7 +124,7 @@ def virtual_key(qcode: str) -> int:
 
 
 def guest_events(qmp_events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Translate the events of QMP's `input-send-event` for the guest helper.
+    """Translate the events of QMP's `input-send-event` for the guest helper. Windows has none for the end of a wheel notch.
 
     @agent claude-opus-5-6
     """
@@ -130,7 +133,7 @@ def guest_events(qmp_events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if axes:
         events.append({"x": axes["x"], "y": axes["y"]})
     for kind, data in ((e["type"], e["data"]) for e in qmp_events):
-        if kind == "btn":
+        if kind == "btn" and (data["down"] or not data["button"].startswith("wheel")):
             events.append({"button": data["button"], "down": data["down"]})
         elif kind == "key":
             events.append({"key": virtual_key(data["key"]["data"]), "down": data["down"]})

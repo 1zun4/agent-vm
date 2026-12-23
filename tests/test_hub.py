@@ -28,6 +28,7 @@ from websockets.sync.client import ClientConnection, connect
 from agent_vm import core, display, hub
 from agent_vm.display import DISPLAYS, LED_STATE
 from agent_vm.limits import GIB
+from agent_vm.remote import virtual_key
 from agent_vm.screen import vnc_capture_image
 
 TOKEN = "t" * 40
@@ -896,8 +897,10 @@ class Computer:
     def __init__(self) -> None:
         self.units = {"studio.service": "inactive", "studio-gpu.service": "inactive"}
         self.colour = "navy"
-        self.typed: list[str] = []
         self.events: list[dict[str, Any]] = []
+        self.asked = 0
+        self.free = threading.Event()
+        self.free.set()
         self.stop_allowed = threading.Event()
         folder = core.runs_dir() / "studio"
         folder.mkdir(parents=True)
@@ -922,6 +925,11 @@ class Computer:
         Image.new("RGB", (640, 360), self.colour).save(out, "JPEG")
         return out.getvalue()
 
+    def paste(self, vm: core.Vm, text: str) -> None:
+        if text == "refused":
+            core.die("pasting failed: the clipboard is busy")
+        self.events.append({"type": "paste", "data": text})
+
     def __enter__(self) -> Self:
         return self
 
@@ -930,6 +938,8 @@ class Computer:
 
     def call(self, command: str, events: list[dict[str, Any]]) -> None:
         assert command == "input-send-event"
+        self.asked += 1
+        self.free.wait(5)
         self.events += events
 
 
@@ -944,7 +954,7 @@ def computer(monkeypatch: pytest.MonkeyPatch, live: Hub) -> Computer:
     monkeypatch.setattr(core, "unit_memory", lambda unit: GIB)
     monkeypatch.setattr(display, "capture_desktop", machine.picture)
     monkeypatch.setattr(display, "controls", lambda vm: machine)
-    monkeypatch.setattr(display, "type_text", lambda vm, text: machine.typed.append(text))
+    monkeypatch.setattr(display, "paste_text", machine.paste)
     return machine
 
 
@@ -970,7 +980,7 @@ def test_a_permanent_machine_is_shown_as_somebodys_own(live: Hub, computer: Comp
 
 
 def test_a_permanent_machine_is_watched_and_driven_from_inside(live: Hub, computer: Computer) -> None:
-    """Verify its picture, mouse, keys and any pasted text go through the machine itself.
+    """Verify its picture, mouse, keys and any pasted text go through the machine itself, in their order.
 
     @agent claude-opus-5-6
     """
@@ -990,14 +1000,49 @@ def test_a_permanent_machine_is_watched_and_driven_from_inside(live: Hub, comput
         viewer.send(message(hub.KEY, type="down", usage=0x04))
         viewer.send(message(hub.KEY, type="up", usage=0x04))
         viewer.send(message(hub.PASTE, requestId=7, text="Grüße, z!"))
+        viewer.send(message(hub.PASTE, requestId=8, text="refused"))
+        viewer.send(message(hub.KEY, type="down", usage=0x05))
+        viewer.send(message(hub.KEY, type="up", usage=0x05))
         assert json.loads(viewer.recv()[1:]) == {"requestId": 7, "ok": True}
-        wait_until(lambda: len(computer.events) >= 10)
-    assert computer.typed == ["Grüße, z!"]
+        assert json.loads(viewer.recv()[1:]) == {"requestId": 8, "ok": False}
+        last = {"type": "key", "data": {"down": False, "key": {"type": "qcode", "data": "b"}}}
+        wait_until(lambda: last in computer.events)
     assert {"type": "abs", "data": {"axis": "y", "value": 32767}} in computer.events
     pressed = [e["data"] for e in computer.events if e["type"] == "btn"]
     assert pressed == [{"button": "left", "down": True}, {"button": "left", "down": False}]
-    keys = [e["data"] for e in computer.events if e["type"] == "key"]
-    assert [(k["key"]["data"], k["down"]) for k in keys] == [("a", True), ("a", False)]
+    typed = [e["data"] if e["type"] == "paste" else (e["data"]["key"]["data"], e["data"]["down"]) for e in computer.events[-5:]]
+    assert typed == [("a", True), ("a", False), "Grüße, z!", ("b", True), ("b", False)]
+
+
+def test_a_viewer_who_leaves_a_busy_machine_holds_no_key_down(live: Hub, computer: Computer) -> None:
+    """Verify what a viewer sent while the machine was slow still arrives once it left, without repeated moves.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("studio")
+    with live.control("studio") as viewer:
+        viewer.recv()
+        viewer.recv()
+        computer.free.clear()
+        viewer.send(message(hub.KEY, type="down", usage=0xE1))
+        wait_until(lambda: computer.asked == 1)
+        viewer.send(message(hub.SCROLL, x=0.5, y=0.5, dx=0, dy=0.3))
+        wait_until(lambda: DISPLAYS["studio"].inputs.qsize() == 8)
+    wait_until(lambda: "studio" not in DISPLAYS)
+    computer.free.set()
+    wait_until(lambda: len(computer.events) == 8)
+    seen = [(e["data"].get("button") or e["data"].get("axis") or "shift", e["data"].get("down")) for e in computer.events]
+    notch = [("wheel-down", True), ("wheel-down", False)]
+    assert seen == [("shift", True), ("x", None), ("y", None), *notch, *notch, ("shift", False)]
+
+
+def test_every_key_reaches_a_machine_on_another_host() -> None:
+    """Verify each key T3 Code can send has a Windows key code.
+
+    @agent claude-opus-5-6
+    """
+    for code in display.QCODES.values():
+        assert virtual_key(code)
 
 
 def test_a_permanent_machine_comes_back_after_a_slow_shutdown(live: Hub, computer: Computer) -> None:

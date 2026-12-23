@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import itertools
 import struct
 import time
 from collections.abc import Callable, Iterator
@@ -15,7 +16,7 @@ from PIL import Image
 from .core import Vm
 from .input import SHIFTED, controls, qcode
 from .screen import check_size, paint, strips
-from .ui import capture_desktop, type_text
+from .ui import capture_desktop, paste_text
 
 RAW, DESKTOP_SIZE, LED_STATE = 0, -223, -261
 LEFT, RIGHT, WHEEL_UP, WHEEL_DOWN = 1, 4, 8, 16
@@ -202,12 +203,12 @@ class GuestDisplay(Display):
     """
 
     def __init__(self, vm: Vm):
-        self.inputs: asyncio.Queue[list[dict[str, Any]]] = asyncio.Queue()
+        self.inputs: asyncio.Queue[list[dict[str, Any]] | tuple[str, asyncio.Future[bool]] | None] = asyncio.Queue()
         self.buttons = 0
         super().__init__(vm)
 
     async def connect(self) -> None:
-        sending = asyncio.create_task(self.send_inputs())
+        self.sending = asyncio.create_task(self.send_inputs())
         before = b""
         try:
             while True:
@@ -226,7 +227,7 @@ class GuestDisplay(Display):
                     self.show(jpeg)
                 await asyncio.sleep(max(0.05, 0.2 - (time.monotonic() - started)))
         finally:
-            sending.cancel()
+            self.inputs.put_nowait(None)
             self.changed.set()
 
     def pointer(self, buttons: int, x: float, y: float) -> None:
@@ -247,24 +248,53 @@ class GuestDisplay(Display):
     async def type(self, text: str) -> bool:
         if self.vm.os != "windows":
             return await super().type(text)
-        await asyncio.to_thread(type_text, self.vm, text)
-        return True
+        pasted = asyncio.get_running_loop().create_future()
+        self.inputs.put_nowait((text, pasted))
+        await asyncio.wait({pasted, self.connection}, return_when=asyncio.FIRST_COMPLETED)
+        return pasted.done() and pasted.result()
 
     async def send_inputs(self) -> None:
+        """Pass input on in the order it came in: events in one go, and text pasted between them.
+
+        It ends with the None after the last input, so the keys a viewer held when it left are still released.
+        """
         while True:
             batch = [await self.inputs.get()]
             while not self.inputs.empty():
                 batch.append(self.inputs.get_nowait())
-            with contextlib.suppress(OSError, RuntimeError, ValueError, SystemExit):
-                await asyncio.to_thread(self.deliver, batch)
+            for kind, items in itertools.groupby(batch, key=type):
+                if kind is list:
+                    await self.attempt(self.deliver, list(items))
+                elif kind is tuple:
+                    for text, pasted in items:
+                        pasted.set_result(await self.attempt(paste_text, self.vm, text))
+                else:
+                    return
+
+    async def attempt(self, act: Callable[..., None], *args: Any) -> bool:
+        try:
+            await asyncio.to_thread(act, *args)
+        except (OSError, RuntimeError, ValueError, SystemExit):
+            return False
+        return True
 
     def deliver(self, batch: list[list[dict[str, Any]]]) -> None:
-        """Pass events on, holding a mouse button for 60 ms because games look at it once per frame."""
+        """Pass events on, but no move to where the pointer is already.
+
+        The helper in Windows spaces them itself. QEMU does not: there a button stays down for 60 ms, because games look at
+        it once per frame, and the wheel's notches stay apart.
+        """
+        place = None
         with controls(self.vm) as channel:
             for events in batch:
+                if events == place:
+                    continue
+                kind, data = events[0]["type"], events[0]["data"]
+                if kind == "abs":
+                    place = events
                 channel.call("input-send-event", events=events)
-                if any(event["type"] == "btn" and event["data"]["down"] for event in events):
-                    time.sleep(0.06)
+                if kind == "btn" and data["down"] and not self.vm.ssh:
+                    time.sleep(0.01 if data["button"].startswith("wheel") else 0.06)
 
 
 DISPLAYS: dict[str, Display] = {}

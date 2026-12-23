@@ -444,6 +444,7 @@ def test_guest_input_events_for_ssh_vms(monkeypatch: pytest.MonkeyPatch) -> None
     vm.name = "far"
     vm_input.pointer(vm, 100, 50, ["left"])
     vm_input.send_keys(vm, [["ctrl", "a"]])
+    vm_input.pointer(vm, 100, 50, ["wheel-down"])
     assert sent == [
         {
             "op": "input",
@@ -458,6 +459,7 @@ def test_guest_input_events_for_ssh_vms(monkeypatch: pytest.MonkeyPatch) -> None
                 {"key": 0x11, "down": False},
             ],
         },
+        {"op": "input", "events": [{"x": 16384, "y": 16384}, {"button": "wheel-down", "down": True}]},
     ]
 
 
