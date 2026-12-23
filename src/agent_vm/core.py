@@ -431,7 +431,7 @@ class Vm:
 
     @property
     def os(self) -> str:
-        return str(self.state["os"])
+        return str(self.state.get("os", "windows") if self.external else self.state["os"])
 
     @property
     def unit(self) -> str | None:
@@ -1711,6 +1711,7 @@ def list_state() -> str:
     """Format a summary of golden images, snapshots, and VMs.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     lines: list[str] = []
     for golden in sorted(golden_dir().glob("*/golden.json")):
@@ -1722,6 +1723,8 @@ def list_state() -> str:
         lines.append(f"snapshot {meta['tag']:12} {meta['os']:8} created {meta['created']} (from {meta.get('source', '?')})")
     for state in sorted(runs_dir().glob("*/state.json")):
         vm = Vm(state.parent.name)
+        if not vm.state:
+            continue
         status = "running" if vm.running() else "stopped"
         kept = "  kept" if vm.state.get("keep") else ""
         lines.append(f"vm       {vm.name:12} {vm.os:8} {status}{kept}")

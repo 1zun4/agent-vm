@@ -1330,6 +1330,7 @@ def perform_action(
     """Invoke a semantic accessibility action (e.g. `invoke`, `toggle`, `select`, `click`) on a control.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     if element_index is not None:
         el = get_cached_element(vm, element_index, snapshot_id=snapshot_id)
@@ -1365,6 +1366,7 @@ def set_element_value(
     """Write arbitrary Unicode `value` directly to an editable control and verify readback.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     if element_index is not None:
         el = get_cached_element(vm, element_index, snapshot_id=snapshot_id)

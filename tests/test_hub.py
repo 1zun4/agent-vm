@@ -229,7 +229,7 @@ def live(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Hub]:
     """
     golden = tmp_path / "golden" / "linux"
     golden.mkdir(parents=True)
-    (golden / "golden.json").write_text(json.dumps({"os": "linux", "ram": "3G", "cpus": "2", "disk": "40G"}))
+    (golden / "golden.json").write_text(json.dumps({"os": "linux", "ram": "3G", "cpus": "2", "disk": "40G", "built": "today"}))
     runtime, screen, exists = Runtime(), Screen(), Path.exists
     monkeypatch.setattr(Path, "exists", lambda path, **options: str(path) == "/dev/kvm" or exists(path, **options))
     monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
@@ -741,6 +741,7 @@ def test_a_folder_that_lost_its_state_is_left_alone(live: Hub) -> None:
         assert (own / "disk.raw").read_text() == "mine"
     with pytest.raises(SystemExit, match="desk has files but no state.json"):
         core.down_vm("desk")
+    assert "desk" not in core.list_state() and "linux-1" in core.list_state()
 
 
 def test_a_silent_runtime_is_no_reason_to_delete_a_vm(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
@@ -1262,7 +1263,7 @@ def test_a_machine_that_gives_no_answer_does_not_hold_up_the_list(monkeypatch: p
 
 @pytest.mark.parametrize(
     ("state", "mistake"),
-    [({}, "KeyError('os')"), ({"os": "win11"}, "KeyError('win11')"), ({"os": "windows", "occupied": ["gpu.service"]}, "AttributeError")],
+    [({"os": "win11"}, "KeyError('win11')"), ({"occupied": ["gpu.service"]}, "AttributeError")],
 )
 def test_a_mistake_in_a_state_written_by_hand_hides_no_other_vm(live: Hub, state: dict[str, Any], mistake: str) -> None:
     """Verify the machine is listed as off with what is wrong, next to the VMs that run.
