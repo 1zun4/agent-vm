@@ -963,7 +963,8 @@ def _windows_rpc(vm: Vm, payload: dict[str, Any]) -> dict[str, Any]:
     The request is written once, however long the pickup takes: a repeated one would type or click twice. The helper leaves
     one alone after a minute, when nobody waits for that click any more. The folder is named after the helper's code, so
     a helper left running by another version is never asked, and a second one of the same version ends at once: whoever
-    waits long starts one, and each knows only its own elements.
+    waits long starts one, and each knows only its own elements. It leaves out windows that do not respond, ends itself
+    when one blocks it for 30 seconds, and lets go of every key when no request came for 15.
 
     @agent gemini-4-neon
     @agent claude-opus-5-6
