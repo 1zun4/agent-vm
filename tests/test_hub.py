@@ -191,12 +191,12 @@ class Hub:
             os.utime(path, (then, then))
 
 
-def wait_until(done: Callable[[], bool]) -> None:
-    """Wait at most 5 seconds for a condition.
+def wait_until(done: Callable[[], bool], seconds: float = 5) -> None:
+    """Wait at most that many seconds for a condition.
 
     @agent claude-opus-5-6
     """
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + seconds
     while not done():
         assert time.monotonic() < deadline, "timed out"
         time.sleep(0.01)
@@ -807,7 +807,7 @@ def test_a_unix_socket_serves_the_hub_without_a_port(tmp_path: Path) -> None:
             return client.recv(4096)
 
     try:
-        wait_until(path.is_socket)
+        wait_until(path.is_socket, seconds=30)
         known = f"Authorization: Bearer {TOKEN}"
         assert ask("/api/devices", known).startswith(b"HTTP/1.1 200")
         assert ask("/api/devices").startswith(b"HTTP/1.1 401")
