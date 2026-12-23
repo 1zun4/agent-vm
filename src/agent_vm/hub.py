@@ -1,7 +1,7 @@
 """Device hub: lists, boots, streams and drives VMs over the part of expo-device-hub's HTTP API that T3 Code speaks.
 
 A disposable VM goes away when it stops, a kept one keeps its disk, and a permanent machine is somebody's own computer: run
-by a systemd unit or on another host, never stopped by the hub itself and never by an agent.
+by a systemd unit or on another host, and never stopped by the hub itself.
 """
 
 from __future__ import annotations
