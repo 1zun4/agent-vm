@@ -119,7 +119,7 @@ While a hub runs it stops disposable VMs: the newest first when the host runs lo
 
 - **Local QEMU run by a systemd user unit:** `{"os": "windows", "unit": "desk.service", "user": "Ada"}`. The unit serves QMP and the guest agent on `runs/<name>/ctl/qmp.sock` and `qga.sock`. `vm_up` / `vm_down` start and stop the unit. A start needs `ram`, such as `"16G"`, and is refused like any other VM's when the host has no memory for it.
 - **Windows on another host:** `{"os": "windows", "ssh": "Ada@desk", "user": "Ada"}`. Needs OpenSSH with key login for an administrator who is signed in to the desktop. `vm_up` / `vm_down` are refused; start it where it runs.
-- `user` replaces `ci` in `$env:CI_HOME` and for `desktop=True`. Screenshots are taken inside Windows and show the primary monitor; the secure desktop (UAC, lock screen) is not visible.
+- `user` replaces `ci` in `$env:CI_HOME` and for `desktop=True`. Screenshots are taken inside Windows and show the primary monitor; the secure desktop (UAC, lock screen) is not visible. On another host, UAC prompts take no clicks or keys at all: start installers through `vm_exec`, which has admin rights.
 - **In T3 Code:** the hub lists both kinds under their `label`, with the picture taken inside Windows, a few times a second. Text pasted there replaces what is in the machine's clipboard. The hub never stops one by itself, and `device_close` only detaches from it. Optional in `state.json`:
   - `note`: told to every agent that opens the machine, such as "Mute it before you start a game."
   - `occupied`: system units that run the same disk in another mode, and what to show meanwhile, such as `{"desk-gpu.service": "it has the whole GPU"}`.

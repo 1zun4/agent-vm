@@ -1106,6 +1106,10 @@ def test_a_permanent_machine_is_shown_as_somebodys_own(live: Hub, computer: Comp
     assert tool["mayShutDown"] is False
     assert "Mute it first." in tool["guide"] and "as user Sam" in tool["guide"] and "only detaches" in tool["guide"]
     assert "shutdown: true" not in tool["guide"]
+    hint = "A UAC prompt takes no clicks or keys from here"
+    far = core.Vm("far")
+    far.state = {"os": "windows", "ssh": "Sam@far", "user": "Sam"}
+    assert hint in hub.guide(far) and hint not in tool["guide"]
 
 
 def test_a_permanent_machine_is_watched_and_driven_from_inside(live: Hub, computer: Computer) -> None:

@@ -147,6 +147,11 @@ def guide(vm: core.Vm) -> str:
             else "That shuts the VM down and keeps its disk. Without a viewer or a command it does so by itself after 2 hours."
         )
     note = f"\n{vm.state['note']}" if vm.state.get("note") else ""
+    if vm.ssh:
+        note += (
+            "\nA UAC prompt takes no clicks or keys from here, because this machine runs on another host: start installers "
+            "through vm_exec, which has admin rights."
+        )
     return f"""\
 {about}: agent-vm drives it, not agent-device.{note}
 With the agent-vm MCP tools, pass name="{vm.name}": vm_ui lists controls with #index handles, vm_click, vm_set_value, \
