@@ -15,6 +15,7 @@ import json
 import logging
 import math
 import os
+import re
 import struct
 import threading
 import time
@@ -61,7 +62,8 @@ KEYSYMS: dict[int, int] = {
     0xE5: 0xFFE2, 0xE6: 0xFFEA, 0xE7: 0xFFEC,
 }
 
-BOOT_SECONDS = 170
+BOOT_SECONDS = 180
+BEAT_SECONDS = 60
 LOOK_SECONDS = 4
 LOOKS: dict[str, Future[bool]] = {}
 ANSWERED: dict[str, float] = {}
@@ -219,8 +221,8 @@ def wait_painted(vm: core.Vm) -> None:
         time.sleep(0.5)
 
 
-def boot(device_id: str) -> str:
-    """Start the VM behind a device id, unless it runs already, and return the VM's name.
+def boot(device_id: str, minutes: float) -> str:
+    """Start the VM behind a device id, unless it runs already, and return the VM's name. Its guest gets `minutes` to come up.
 
     A kept VM starts with the size it had before, a permanent machine through its own unit.
 
@@ -234,10 +236,10 @@ def boot(device_id: str) -> str:
                 core.die(f"{vm.label} cannot start: {state}")
             STOPPED.pop(vm.name, None)
             if vm.external:
-                core.up_vm(vm.name, wait=2.5)
+                core.up_vm(vm.name, wait=minutes)
             else:
                 size = {key: vm.state.get(key) for key in ("ram", "cpus", "gpu")}
-                wait_painted(core.up_vm(vm.name, wait=2.5, **size))
+                wait_painted(core.up_vm(vm.name, wait=minutes, **size))
         return vm.name
 
     kind, _, image = device_id.partition("-")
@@ -257,7 +259,7 @@ def boot(device_id: str) -> str:
             (core.runs_dir() / name).mkdir(parents=True)
             break
     try:
-        wait_painted(core.up_vm(name, wait=2.5, **source))
+        wait_painted(core.up_vm(name, wait=minutes, **source))
     except BaseException:
         with contextlib.suppress(RuntimeError):
             core.discard(name)
@@ -617,14 +619,27 @@ async def list_devices(_: Request) -> Response:
         return PlainTextResponse(str(error), 503)
 
 
-async def boot_device(request: Request) -> JSONResponse:
-    """Boot a device and answer with the id of the VM that runs now, or before T3 Code gives up after 3 minutes.
+async def boot_device(request: Request) -> StreamingResponse:
+    """Boot a device and answer with the id of the VM that runs now, or 10 seconds before the caller gives up.
+
+    T3 Code names its limit in a `Prefer: wait=<seconds>` header, older versions wait 3 minutes and do not say so. Spaces in
+    front of the answer keep the connection: T3 Code's HTTP client drops one that is silent for 5 minutes.
 
     @agent claude-opus-5-6
     """
     device_id = await text_field(request, "id")
-    slow = "it is still starting and takes longer than usual: open it from the device list in a moment"
-    return await answer(lambda: boot(device_id), BOOT_SECONDS, {"ok": False, "error": slow})
+    named = re.search(r"\bwait=(\d+)", request.headers.get("prefer", ""))
+    seconds = (int(named[1]) if named else BOOT_SECONDS) - 10
+    slow = f"it is still starting after a timeout of {seconds} seconds: open it from the device list in a moment"
+
+    async def beats() -> AsyncGenerator[bytes]:
+        booting = answer(lambda: boot(device_id, seconds / 60), seconds, {"ok": False, "error": slow})
+        answering = asyncio.create_task(booting)
+        while not (await asyncio.wait({answering}, timeout=BEAT_SECONDS))[0]:
+            yield b" "
+        yield bytes(answering.result().body)
+
+    return StreamingResponse(beats(), media_type="application/json")
 
 
 async def attach_device(_: Request) -> JSONResponse:

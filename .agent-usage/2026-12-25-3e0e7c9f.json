@@ -1,0 +1,13 @@
+{
+  "date": "2026-12-25",
+  "change": "fix: slow windows starts",
+  "tool": "claude-code",
+  "models": [
+    {
+      "model": "claude-opus-5-6",
+      "provider": "anthropic",
+      "tokens": { "input": 8, "cachedInput": 2827540, "cacheWrite": 7713, "output": 6415 },
+      "usd": 0.73
+    }
+  ]
+}

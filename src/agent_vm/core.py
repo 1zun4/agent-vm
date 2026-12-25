@@ -1112,7 +1112,7 @@ def wait_ready(vm: Vm, minutes: float, marker: str | None = None) -> None:
             elif desktop_ready(vm):
                 return
         time.sleep(poll_interval)
-    die(f"guest not ready after {minutes} min")
+    die(f"guest not ready after {minutes:g} min")
 
 
 def write_guest(vm: Vm, path: str, data: bytes) -> None:

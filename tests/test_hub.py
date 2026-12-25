@@ -522,13 +522,31 @@ def test_a_slow_start_is_announced_and_goes_on(monkeypatch: pytest.MonkeyPatch, 
     @agent claude-opus-5-6
     """
     ready = threading.Event()
-    monkeypatch.setattr(hub, "BOOT_SECONDS", 0.2)
+    monkeypatch.setattr(hub, "BOOT_SECONDS", 10.2)
     monkeypatch.setattr(core, "wait_ready", lambda vm, minutes: ready.wait(5))
     slow = live.boot("new-linux")
-    assert slow["ok"] is False and "still starting" in slow["error"]
+    assert slow["ok"] is False and "still starting after a timeout" in slow["error"]
     wait_until(lambda: live.booted() == ["linux-1"])
     ready.set()
     assert live.boot("linux-1") == {"ok": True, "id": "linux-1"}
+
+
+def test_a_caller_with_patience_hears_of_a_slow_start_at_its_end(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify T3 Code's own limit counts for the guest too when it names one, and that something comes meanwhile, or its
+    client hangs up.
+
+    @agent claude-opus-5-6
+    """
+    ready = threading.Event()
+    patience: list[float] = []
+    monkeypatch.setattr(hub, "BOOT_SECONDS", 10)
+    monkeypatch.setattr(hub, "BEAT_SECONDS", 0.05)
+    monkeypatch.setattr(core, "wait_ready", lambda vm, minutes: patience.append(minutes * 60) or ready.wait(5))
+    with live.request("/api/devices/boot", {"id": "new-linux"}, Prefer="wait=600") as response:
+        assert response.read(3) == b"   "
+        ready.set()
+        assert json.load(response) == {"ok": True, "id": "linux-1"}
+    assert patience == [pytest.approx(590)]
 
 
 def test_a_vm_that_was_stopped_can_come_back(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
