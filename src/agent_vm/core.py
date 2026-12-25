@@ -432,7 +432,7 @@ class Vm:
 
     @property
     def os(self) -> str:
-        return str(self.state.get("os", "windows") if self.external else self.state["os"])
+        return str(self.state["os"] if self.ours and not self.external else self.state.get("os", "windows"))
 
     @property
     def unit(self) -> str | None:
@@ -447,9 +447,14 @@ class Vm:
         return bool(self.unit or self.ssh)
 
     @property
+    def ours(self) -> bool:
+        """Whether `agent-vm` wrote the state, as opposed to somebody who added a machine of their own by hand."""
+        return bool(self.state.keys() & {"keep", "ports"})
+
+    @property
     def disposable(self) -> bool:
-        """Whether the VM goes away with its disk when it stops. A folder without a state is no VM."""
-        return bool(self.state) and not (self.external or self.state.get("keep") or self.name.startswith("build-"))
+        """Whether the VM goes away with its disk when it stops. A folder without a state of ours is no VM."""
+        return self.ours and not (self.external or self.state.get("keep") or self.name.startswith("build-"))
 
     @property
     def user(self) -> str:
@@ -509,7 +514,8 @@ class Vm:
         """Have the VM's disk and container alone while it is started, stopped, saved, restored or deleted.
 
         A folder without a state is no VM, so what a failed start left there goes away. Files that were there before may be
-        somebody's own machine whose state is missing for a moment, such as a link that leads nowhere: those stay.
+        somebody's own machine whose state is missing for a moment, such as a link that leads nowhere, or has a mistake in it,
+        such as a misspelled `unit`: those stay.
         """
         (self.dir / "ctl").mkdir(parents=True, exist_ok=True)
         try:
@@ -517,8 +523,8 @@ class Vm:
         except (TimeoutError, FileNotFoundError):
             die(f"{self.name} is being started, stopped, saved or restored; try again in a moment")
         with lock:
-            if not self.state and not self.name.startswith("build-") and any(p.name != "ctl" for p in self.dir.iterdir()):
-                die(f"{self.dir} has files but no state.json; restore that file or move the folder away")
+            if not self.ours and not self.name.startswith("build-") and any(p.name != "ctl" for p in self.dir.iterdir()):
+                die(f"{self.dir} has files but no valid state.json; restore or correct that file, or move the folder away")
             try:
                 yield
             finally:
@@ -1487,15 +1493,27 @@ def discard(name: str) -> None:
                 vm.delete()
 
 
-def sweep_stopped() -> None:
-    """Clean up stopped throwaway VM directories.
+def sweep_stopped(unused: float = 0) -> None:
+    """Clean up stopped throwaway VM directories, and screenshots that are a day old and whose VM is gone.
+
+    They outlive their VM because `agent-vm run --shots` deletes it before anybody can look at them. A VM that was in use less
+    than `unused` seconds ago stays, for its container's log or a snapshot.
 
     @agent gemini-4-neon
     @agent claude-opus-5-6
     """
     for state in runs_dir().glob("*/state.json"):
-        if Vm(state.parent.name).disposable:
-            discard(state.parent.name)
+        with contextlib.suppress(OSError, ValueError):
+            vm = Vm(state.parent.name)
+            if vm.disposable and (not unused or time.time() - vm.last_used() > unused):
+                discard(vm.name)
+    for folder in shots_dir().glob("*/"):
+        if not (runs_dir() / folder.name).exists():
+            with contextlib.suppress(OSError):
+                for shot in folder.glob("[0-9]" * 6 + "-" + "[0-9]" * 4 + "-*.png"):
+                    if time.time() - shot.stat().st_mtime > 24 * 3600:
+                        shot.unlink()
+                folder.rmdir()
 
 
 def up_vm(
@@ -1614,8 +1632,8 @@ def power_off(vm: Vm, hurry: Callable[[], bool] = lambda: False) -> None:
             agent.close()
 
 
-def down_vm(name: str, keep: bool = False, hurry: Callable[[], bool] = lambda: False) -> None:
-    """Stop a VM and delete its disk unless it was marked persistent, which `keep` does.
+def down_vm(name: str, keep: bool = False, hurry: Callable[[], bool] = lambda: False, delete: bool = False) -> None:
+    """Stop a VM and delete its disk unless it was marked persistent, which `keep` does and `delete` overrules.
 
     Throwaway VMs stop immediately since their disk is discarded; kept VMs get a graceful shutdown unless in a `hurry`.
 
@@ -1625,11 +1643,15 @@ def down_vm(name: str, keep: bool = False, hurry: Callable[[], bool] = lambda: F
     vm = Vm(name)
     if vm.ssh:
         die(f"{name} runs on another host; stop it there")
+    if delete and not vm.state:
+        die(f"no VM named {name}")
     if vm.unit:
+        if delete:
+            die(f"{name} is run by {vm.unit} and keeps its own disk")
         systemctl("stop", vm.unit)
         return
     with vm.changing():
-        if vm.state and (keep or vm.state.get("keep")):
+        if vm.state and (keep or vm.state.get("keep")) and not delete:
             if not vm.state.get("keep"):
                 vm.state["keep"] = True
                 vm.save()

@@ -183,8 +183,10 @@ def devices() -> list[dict[str, Any]]:
     listed = vms()
     booted = on(listed)
     for vm in listed:
-        if vm.external:
+        if vm.external or not vm.ours:
             try:
+                if not vm.external:
+                    raise LookupError("it names neither a unit nor an ssh target")
                 state = vm.occupied() or ("shutting down" if vm.name in STOPPING or vm.stopping() else "")
                 version = f"Permanent, {state}" if state else "Permanent"
                 shown, about = device(vm.name, vm.os, "", version, vm.name in booted), guide(vm)
@@ -221,6 +223,17 @@ def wait_painted(vm: core.Vm) -> None:
         time.sleep(0.5)
 
 
+def sweep(unused: float = 0) -> None:
+    """Clean up after the VMs that went off by themselves. Their viewers and names are treated like those of stopped ones.
+
+    @agent claude-opus-5-6
+    """
+    before = {vm.name for vm in vms()}
+    core.sweep_stopped(unused)
+    for name in before - {vm.name for vm in vms()}:
+        STOPPED.setdefault(name, "went off by itself")
+
+
 def boot(device_id: str, minutes: float) -> str:
     """Start the VM behind a device id, unless it runs already, and return the VM's name. Its guest gets `minutes` to come up.
 
@@ -250,7 +263,7 @@ def boot(device_id: str, minutes: float) -> str:
     else:
         core.die(f"no device named {device_id}")
 
-    core.sweep_stopped()
+    sweep()
     for number in itertools.count(1):
         name = f"{SHORT_NAMES[os_name]}-{number}"
         if name in STOPPED or core.Vm(name).inspect() is not None:
@@ -312,7 +325,8 @@ class Guard:
     def look(self, everything: bool = False) -> None:
         """Stop what is due while memory runs low, and also what is over its time when `everything` counts.
 
-        A VM that does not answer or stop is left out until `everything` counts again, so the others get their turn.
+        A VM that does not answer or stop is left out until `everything` counts again, so the others get their turn. Then
+        also goes what VMs left that went off by themselves and that nobody used for 10 minutes.
         """
         available, total = core.host_memory()
         low = limits.low_memory(available, total, falling=max(0, self.available - available))
@@ -328,6 +342,11 @@ class Guard:
             except (Exception, SystemExit):
                 LOG.exception("%s does not stop", name)
                 self.stuck.add(name)
+        if everything:
+            try:
+                sweep(unused=600)
+            except (OSError, RuntimeError, ValueError):
+                LOG.exception("could not clean up")
 
     def running(self) -> list[limits.Running]:
         """Measure every VM that runs."""

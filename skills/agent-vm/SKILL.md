@@ -111,7 +111,7 @@ Use the `agent-vm` MCP tools (`vm_up`, `vm_windows`, `vm_focus_window`, `vm_ui`,
 
 `agent-vm hub` (token of 32+ characters in `AGENT_VM_HUB_TOKEN`, `127.0.0.1:4717`) lets T3 Code list, start, watch and stop VMs. Start VMs with T3 Code's `device_open` there, so the user can watch, and drive them with these tools by the device id it returns.
 
-While a hub runs it stops disposable VMs: the newest first when the host runs low on memory, any after 30 minutes without a viewer, a command or a connection to its ports, all after 8 hours. A VM that is gone was stopped for one of these; start a new one. Use `keep=True` for state that must survive: such a VM only shuts down, after 2 hours without use or when the host runs low and no disposable VM is left to stop. A job started with `detach=True` does not count as use, so look in on it.
+While a hub runs it stops disposable VMs: the newest first when the host runs low on memory, any after 30 minutes without a viewer, a command or a connection to its ports, all after 8 hours. A VM that is gone was stopped for one of these; start a new one. Use `keep=True` for state that must survive: such a VM only shuts down, after 2 hours without use or when the host runs low and no disposable VM is left to stop. Its disk takes 15 to 25 GB until `agent-vm down NAME --delete`. The CLI's screenshots of a VM go a day after it did, so copy what you want to keep. A job started with `detach=True` does not count as use, so look in on it.
 
 ## Persistent and Remote Windows Machines
 
@@ -147,6 +147,6 @@ agent-vm snapshot save installed w1
 agent-vm snapshot restore installed w1
 agent-vm watch w1 --every 1 --seconds 15 --gif demo.gif --badge 'Windows 11'
 agent-vm run --os windows --desktop --copy src.tar='C:\ci\src.tar' -- 'tar -xf C:\ci\src.tar -C C:\ci; ...'
-agent-vm down w1
+agent-vm down w1 [--delete]
 AGENT_VM_HUB_TOKEN=... agent-vm hub [--host 127.0.0.1] [--port 4717 | --socket PATH]
 ```

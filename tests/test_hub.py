@@ -686,6 +686,37 @@ def test_a_vm_stays_while_its_snapshot_is_saved_or_restored(monkeypatch: pytest.
     assert len(copies) == 4
     assert live.booted() == ["linux-1", "linux-2", "linux-3"]
     assert (live.home / "runs" / "linux-1" / "storage" / "golden.json").exists()
+    core.snapshot_restore("case-2", "signed-in")
+    assert core.Vm("case-2").disposable
+
+
+def test_the_regular_check_deletes_what_a_vm_that_went_off_left(live: Hub) -> None:
+    """Verify a disposable VM's disk goes 10 minutes after the VM shut down from inside, and that a kept one's stays.
+
+    Whoever had it open may still close it, and never finds another VM under its name.
+
+    @agent claude-opus-5-6
+    """
+    live.boot("new-linux")
+    core.up_vm("mine", os_name="linux", keep=True)
+    broken = live.home / "runs" / "a" / "state.json"
+    broken.parent.mkdir()
+    broken.write_text("{")
+    live.runtime.running.clear()
+    live.guard.look(everything=True)
+    assert (live.home / "runs" / "linux-1" / "storage").exists()
+    for name in ("linux-1", "mine"):
+        live.age(name, 11)
+    live.guard.look(everything=True)
+    assert sorted(path.name for path in (live.home / "runs").iterdir()) == ["a", "mine"]
+    assert (live.home / "runs" / "mine" / "storage" / "golden.json").exists()
+    broken.unlink()
+    assert live.shut_down("linux-1") == {"ok": True}
+    with live.video("linux-1") as video:
+        assert chunk(video) == (hub.END, b'{"reason": "went off by itself"}')
+    assert live.boot("new-linux") == {"ok": True, "id": "linux-2"}
+    live.runtime.running.clear()
+    assert live.boot("new-linux") == {"ok": True, "id": "linux-3"}
 
 
 def test_a_disk_is_not_touched_while_it_is_copied(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
@@ -765,8 +796,10 @@ def test_a_vm_whose_starter_dies_is_seen_or_swept(monkeypatch: pytest.MonkeyPatc
     assert not (live.home / "runs" / "linux-2").exists()
 
 
-def test_a_folder_that_lost_its_state_is_left_alone(live: Hub) -> None:
-    """Verify the cleanup before a start, a start and a stop keep the disk of a machine whose state leads nowhere for a while.
+@pytest.mark.parametrize("state", [None, {"os": "linux", "units": "desk.service", "user": "Ada"}], ids=["lost", "misspelled"])
+def test_a_folder_whose_state_is_lost_or_wrong_is_left_alone(live: Hub, state: dict[str, str] | None) -> None:
+    """Verify the cleanups, a start and a stop keep the disk of a machine whose state leads nowhere for a while, or in which
+    `unit` is misspelled.
 
     @agent claude-opus-5-6
     """
@@ -776,14 +809,19 @@ def test_a_folder_that_lost_its_state_is_left_alone(live: Hub) -> None:
     (own / "state.json").symlink_to(live.home / "moved.json")
     (live.home / "runs").mkdir()
     (live.home / "runs" / "desk").symlink_to(own)
+    if state:
+        (live.home / "moved.json").write_text(json.dumps(state))
+        live.age("desk", 11)
+    live.guard.look(everything=True)
     assert live.boot("new-linux") == {"ok": True, "id": "linux-1"}
+    assert live.boot("desk")["ok"] is False
     for act in (lambda: core.up_vm("desk", os_name="linux"), lambda: core.down_vm("desk"), lambda: core.discard("desk")):
         with contextlib.suppress(SystemExit):
             act()
         assert (own / "disk.raw").read_text() == "mine"
-    with pytest.raises(SystemExit, match="desk has files but no state.json"):
+    with pytest.raises(SystemExit, match="desk has files but no valid state.json"):
         core.down_vm("desk")
-    assert "desk" not in core.list_state() and "linux-1" in core.list_state()
+    assert "linux-1" in core.list_state()
 
 
 def test_a_silent_runtime_is_no_reason_to_delete_a_vm(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
@@ -1312,7 +1350,11 @@ def test_a_machine_that_gives_no_answer_does_not_hold_up_the_list(monkeypatch: p
 
 @pytest.mark.parametrize(
     ("state", "mistake"),
-    [({"os": "win11"}, "KeyError('win11')"), ({"occupied": ["gpu.service"]}, "AttributeError")],
+    [
+        ({"os": "win11"}, "KeyError('win11')"),
+        ({"occupied": ["gpu.service"]}, "AttributeError"),
+        ({"unit": "", "units": "desk.service"}, "it names neither a unit nor an ssh target"),
+    ],
 )
 def test_a_mistake_in_a_state_written_by_hand_hides_no_other_vm(live: Hub, state: dict[str, Any], mistake: str) -> None:
     """Verify the machine is listed as off with what is wrong, next to the VMs that run.
@@ -1322,7 +1364,8 @@ def test_a_mistake_in_a_state_written_by_hand_hides_no_other_vm(live: Hub, state
     live.boot("new-linux")
     folder = live.home / "runs" / "desk"
     folder.mkdir()
-    (folder / "state.json").write_text(json.dumps({**state, "unit": "desk.service", "label": "Desk"}))
+    (folder / "state.json").write_text(json.dumps({"unit": "desk.service", "label": "Desk", **state}))
     shown = {device["id"]: device for device in live.json("/api/devices")["simulators"]}
     assert shown["linux-1"]["booted"]
     assert shown["desk"]["name"] == "Desk" and not shown["desk"]["booted"] and mistake in shown["desk"]["version"]
+    assert {"desk", "linux-1"} <= set(core.list_state().split())

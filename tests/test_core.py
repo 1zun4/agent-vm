@@ -1078,7 +1078,7 @@ def test_down_keep_makes_a_vm_a_kept_one(monkeypatch: pytest.MonkeyPatch, tmp_pa
     monkeypatch.setattr(core.Vm, "inspect", lambda _: None)
     for name in ("w1", "w2"):
         vm = core.Vm(name)
-        vm.state = {"os": "linux"}
+        vm.state = {"os": "linux", "keep": False}
         vm.save()
         (vm.dir / "storage").mkdir()
     core.down_vm("w1", keep=True)
@@ -1087,6 +1087,51 @@ def test_down_keep_makes_a_vm_a_kept_one(monkeypatch: pytest.MonkeyPatch, tmp_pa
     assert (tmp_path / "runs" / "w1" / "storage").exists()
     core.down_vm("nobody", keep=True)
     assert [path.name for path in (tmp_path / "runs").iterdir()] == ["w1"]
+
+
+def test_a_kept_vm_is_deleted_on_request(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify `agent-vm down --delete` takes the disk of a kept VM along, but neither stops nor deletes somebody's own.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
+    monkeypatch.setattr(core.Vm, "inspect", lambda _: None)
+    monkeypatch.setattr(core, "systemctl", mock.Mock(side_effect=AssertionError("stopped")))
+    for name, state in (("mine", {}), ("desk", {"unit": "desk.service"}), ("far", {"ssh": "Ada@far"})):
+        vm = core.Vm(name)
+        vm.state = {"os": "windows", "keep": True, **state}
+        vm.save()
+        (vm.dir / "storage").mkdir()
+    for name, refusal in (("desk", "desk is run by desk.service"), ("far", "far runs on another host"), ("typo", "no VM named typo")):
+        with pytest.raises(SystemExit, match=refusal):
+            cli.main(["down", name, "--delete"])
+    with pytest.raises(SystemExit) as done:
+        cli.main(["down", "mine", "--delete"])
+    assert done.value.code == 0
+    assert sorted(path.name for path in (tmp_path / "runs").iterdir()) == ["desk", "far"]
+
+
+def test_screenshots_go_a_day_after_their_vm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify `agent-vm run --shots` can still be reviewed, and that no other file and no existing VM's pictures go.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
+    vm = core.Vm("mine")
+    vm.state = {"os": "linux", "keep": True}
+    vm.save()
+    picture = Image.new("RGB", (4, 4))
+    for name in ("mine", "gone", "run-linux-7"):
+        path, _ = screen.save_shot(core.Vm(name), "click", picture)
+        if name != "run-linux-7":
+            os.utime(path, (1, 1))
+    (tmp_path / "shots" / "gone" / "report.png").touch()
+    core.sweep_stopped()
+    left = sorted(str(path.relative_to(tmp_path / "shots")).split("/")[0] for path in (tmp_path / "shots").glob("*/*"))
+    assert left == ["gone", "mine", "run-linux-7"]
+    (tmp_path / "shots" / "gone" / "report.png").unlink()
+    core.sweep_stopped()
+    assert sorted(path.name for path in (tmp_path / "shots").iterdir()) == ["mine", "run-linux-7"]
 
 
 def test_a_recording_is_bounded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

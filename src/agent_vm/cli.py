@@ -132,8 +132,9 @@ def _cmd_down(args: argparse.Namespace) -> int:
     """Stop a VM and remove throwaway state.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
-    core.down_vm(args.name, keep=args.keep)
+    core.down_vm(args.name, keep=args.keep, delete=args.delete)
     return 0
 
 
@@ -554,6 +555,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the top-level `agent-vm` CLI argument parser.
 
     @agent gemini-4-neon
+    @agent claude-opus-5-6
     """
     parser = argparse.ArgumentParser(
         prog="agent-vm",
@@ -608,7 +610,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("down", help="stop a VM and remove its disk unless kept")
     p.add_argument("name")
-    p.add_argument("--keep", action="store_true")
+    fate = p.add_mutually_exclusive_group()
+    fate.add_argument("--keep", action="store_true")
+    fate.add_argument("--delete", action="store_true", help="remove the disk of a kept VM too")
     p.set_defaults(handler=_cmd_down)
 
     p = sub.add_parser("view", help="show web viewer, VNC, RDP, SSH, and shared folder")
