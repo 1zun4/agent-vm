@@ -93,7 +93,7 @@ class Display:
     async def type(self, text: str) -> bool:
         """Type ASCII characters on a US layout, no faster than QEMU passes keys on; false if some are left out."""
         complete = True
-        for char in text:
+        for char in text.replace("\r\n", "\n"):
             if char in "\n\t":
                 keys = (RETURN if char == "\n" else TAB,)
             elif " " <= char <= "~":
@@ -105,6 +105,13 @@ class Display:
             self.chord(*keys)
             await asyncio.sleep(0.02 * len(keys))
         return complete
+
+    async def attempt(self, act: Callable[..., None], *args: Any) -> bool:
+        try:
+            await asyncio.to_thread(act, *args)
+        except (OSError, RuntimeError, ValueError, SystemExit):
+            return False
+        return True
 
 
 class VncDisplay(Display):
@@ -196,6 +203,20 @@ class VncDisplay(Display):
     def send(self, message: bytes) -> None:
         if self.number and self.writer and not self.closed:
             self.writer.write(message)
+
+    async def type(self, text: str) -> bool:
+        """Have the helper in Windows write what a US keyboard has no keys for, since VNC only passes keys on."""
+        if self.vm.os != "windows" or text.isascii():
+            return await super().type(text)
+        return await self.attempt(self.insert, text)
+
+    def insert(self, text: str) -> None:
+        """Type a single letter, which leaves the clipboard alone, and paste more than one."""
+        if len(text) > 1 or ord(text) > 0xFFFF:
+            paste_text(self.vm, text)
+            return
+        with GuestInput(self.vm) as helper:
+            helper.call("input-send-event", events=[{"type": "letter", "data": text}])
 
 
 def switch(events: list[dict[str, Any]]) -> tuple[str, bool]:
@@ -301,13 +322,6 @@ class GuestDisplay(Display):
                         pasted.set_result(await self.attempt(paste_text, self.vm, text))
                 else:
                     return
-
-    async def attempt(self, act: Callable[..., None], *args: Any) -> bool:
-        try:
-            await asyncio.to_thread(act, *args)
-        except (OSError, RuntimeError, ValueError, SystemExit):
-            return False
-        return True
 
     def deliver(self, batch: list[list[dict[str, Any]]]) -> None:
         """Pass events on, but no move to where the pointer is already.

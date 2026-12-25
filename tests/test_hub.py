@@ -26,7 +26,7 @@ from PIL import Image
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.sync.client import ClientConnection, connect
 
-from agent_vm import core, display, hub
+from agent_vm import core, display, hub, ui
 from agent_vm.display import DISPLAYS, LED_STATE
 from agent_vm.limits import GIB
 from agent_vm.remote import virtual_key
@@ -396,6 +396,30 @@ def test_input_becomes_mouse_and_keys(live: Hub) -> None:
             assert live.events() == [(1, hub.SHIFT)]
             viewer.close()
             assert live.events() == [(0, hub.SHIFT)]
+
+
+def test_text_without_us_keys_reaches_a_windows_vm(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
+    """Verify its helper writes a letter or pastes more, that plain text stays with VNC, and that a loss is reported.
+
+    @agent claude-opus-5-6
+    """
+    (live.home / "golden" / "windows").mkdir()
+    golden = {"os": "windows", "ram": "3G", "cpus": "2", "disk": "64G", "built": "today"}
+    (live.home / "golden" / "windows" / "golden.json").write_text(json.dumps(golden))
+    asked: list[dict[str, Any]] = []
+    monkeypatch.setattr(ui, "_windows_rpc", lambda vm, payload: asked.append(payload) or {"ok": payload.get("text") != "§1"})
+    assert live.boot("new-windows") == {"ok": True, "id": "win-1"}
+    with live.control("win-1") as viewer:
+        viewer.recv()
+        viewer.recv()
+        for text in ("ä", "Grüße, 5 €\n", "😀", "§1", "a\r\n"):
+            viewer.send(message(hub.PASTE, requestId=1, text=text))
+            assert json.loads(viewer.recv()[1:]) == {"requestId": 1, "ok": text != "§1"}
+    assert asked == [
+        {"op": "input", "events": [{"letter": "ä"}]},
+        *({"op": "paste", "text": text} for text in ("Grüße, 5 €\r\n", "😀", "§1")),
+    ]
+    assert live.events() == [(1, ord("a")), (0, ord("a")), (1, hub.RETURN), (0, hub.RETURN)]
 
 
 def test_low_memory_stops_the_newest_vm_and_says_why(monkeypatch: pytest.MonkeyPatch, live: Hub) -> None:
