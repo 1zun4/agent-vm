@@ -635,6 +635,30 @@ def test_guest_input_events_for_ssh_vms(monkeypatch: pytest.MonkeyPatch) -> None
     ]
 
 
+def test_a_control_is_clicked_where_it_is_after_a_new_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify a list of controls brings the size of its screen along, so an older picture's size counts no more.
+
+    @agent claude-opus-5-6
+    """
+    sent: list[dict[str, int]] = []
+    yes = {"id": 1, "x": 1820, "y": 980, "w": 80, "h": 30, "role": "button", "name": "Yes", "actions": ["invoke"]}
+
+    def helper(_vm: object, payload: dict[str, Any]) -> dict[str, Any]:
+        sent.extend(payload.get("events", []))
+        return {"ok": True, "tree": "t1", "screen": [1920, 1080], "elements": [yes]}
+
+    monkeypatch.setattr(ui, "_windows_rpc", helper)
+    monkeypatch.setitem(screen.SIZES, "far", (2560, 1440))
+    vm = core.Vm("far")
+    vm.state = {"os": "windows", "ssh": "Ada@far"}
+    ui.snapshot_ui(vm)
+    for target in ({"element_index": 1}, {"text": "Yes"}):
+        x, y, _ = vm_input.resolve_target(vm, **target)
+        vm_input.pointer(vm, x, y)
+        assert sent.pop() == {"x": round(1820 * 32767 / 1919), "y": round(980 * 32767 / 1079)}
+    ui.clear_snapshot(vm.name)
+
+
 def test_slow_windows_helper_gets_a_request_only_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify a late pickup starts a helper without repeating the request, which would type or click twice.
 

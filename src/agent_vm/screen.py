@@ -18,9 +18,8 @@ from pathlib import Path
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from .core import Vm, qmp, shots_dir
-from .ui import capture_desktop
+from .ui import SIZES, capture_desktop
 
-SIZES: dict[str, tuple[int, int]] = {}
 LAST_THUMB: dict[str, Image.Image] = {}
 MAX_FRAMES = 200
 

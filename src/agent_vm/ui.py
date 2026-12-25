@@ -69,6 +69,7 @@ public static class Win32Focus {
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool IsHungAppWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
     public static long GetForeground() { return GetForegroundWindow().ToInt64(); }
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, int x, int y, int data, UIntPtr extra);
     [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
@@ -263,7 +264,8 @@ function Handle-Tree($req) {
         }
         Walk-Node $entry.node 0 $wname $elements
     }
-    return @{ ok = $true; tree = $script:tree; windows = @($windows); elements = @($elements) }
+    $screen = @([Win32Focus]::GetSystemMetrics(0), [Win32Focus]::GetSystemMetrics(1))
+    return @{ ok = $true; tree = $script:tree; screen = $screen; windows = @($windows); elements = @($elements) }
 }
 
 function Handle-Invoke($req) {
@@ -935,6 +937,7 @@ class UiSnapshot:
     by_id: dict[int, dict[str, Any]] = field(default_factory=dict)
 
 
+SIZES: dict[str, tuple[int, int]] = {}
 UI_SNAPSHOTS: dict[str, UiSnapshot] = {}
 _SNAPSHOT_SEQ: int = 0
 
@@ -1224,7 +1227,8 @@ def snapshot_ui(vm: Vm, window: str | None = None) -> UiSnapshot:
     """Capture and cache a fresh accessibility snapshot (windows + indexed elements) for `vm`.
 
     Windows' helper numbers its elements anew for every snapshot, whoever takes it. Each one carries the name of its tree, so
-    the helper can refuse an index that means something else by now.
+    the helper can refuse an index that means something else by now. The size of the screen comes along, because it may have
+    changed since the last picture.
 
     @agent gemini-4-neon
     @agent claude-opus-5-6
@@ -1239,6 +1243,9 @@ def snapshot_ui(vm: Vm, window: str | None = None) -> UiSnapshot:
 
     if not data.get("ok", True):
         raise RuntimeError(str(data.get("error") or "UI query failed"))
+    if data.get("screen"):
+        width, height = data["screen"]
+        SIZES[vm.name] = (width, height)
 
     raw_elements = data.get("elements") or []
     if isinstance(raw_elements, dict):
