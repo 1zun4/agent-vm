@@ -10,6 +10,7 @@ import socket
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -713,6 +714,87 @@ def test_guest_agent_sync_is_repeated_when_the_first_is_lost(monkeypatch: pytest
         assert ch.call("guest-ping") == {"pong": 1}
     thread.join(5)
     assert not thread.is_alive()
+
+
+def silent(_now: float) -> bool:
+    """Stand in for a container runtime without an answer.
+
+    @agent claude-opus-5-6
+    """
+    raise RuntimeError("docker does not answer")
+
+
+GONE = "win-1 stopped or was restarted while the command ran"
+
+
+@pytest.mark.parametrize(
+    ("state", "runs", "answers", "renewed", "lost", "ends"),
+    [
+        ({}, lambda now: now < 60, lambda now: now < 60, None, True, (75, GONE)),
+        ({}, lambda now: True, lambda now: True, 60, True, (75, GONE)),
+        ({}, lambda now: True, lambda now: not 60 < now < 100, None, True, (126, GONE)),
+        ({}, silent, lambda now: True, None, False, None),
+        ({"ssh": "Ada@far"}, None, lambda now: not 60 < now < 100, None, True, (126, GONE)),
+        ({"ssh": "Ada@far"}, None, lambda now: not 60 < now < 150, 60, False, None),
+        ({"ssh": "Ada@far"}, None, lambda now: now < 60, None, True, (195, r"may still run; log: .*out\.log")),
+    ],
+    ids=[
+        "stopped",
+        "restarted",
+        "Windows restarted",
+        "silent runtime",
+        "other host restarted",
+        "network gone for a moment",
+        "other host turned off",
+    ],
+)
+def test_a_desktop_command_is_lost_with_its_vm(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    state: dict[str, str],
+    runs: Callable[[float], bool] | None,
+    answers: Callable[[float], bool],
+    renewed: int | None,
+    lost: bool,
+    ends: tuple[int, str] | None,
+) -> None:
+    """Verify an agent hears soon that its VM stopped or started anew, and that a short silence loses no command.
+
+    @agent claude-opus-5-6
+    """
+    monkeypatch.setenv("AGENT_VM_HOME", str(tmp_path))
+    vm = core.Vm("win-1")
+    vm.state = {"os": "windows", **state}
+    vm.save()
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+        if renewed is not None and now[0] == renewed:
+            os.utime(vm.dir / "state.json", (1, 1))
+
+    monkeypatch.setattr(core, "time", mock.Mock(time=lambda: now[0], monotonic=lambda: now[0], time_ns=lambda: 1, sleep=sleep))
+    if runs:
+        monkeypatch.setattr(core.Vm, "running", lambda _: runs(now[0]))
+    monkeypatch.setattr(core, "guest_ready", lambda _: answers(now[0]))
+    slow = iter([124])
+    monkeypatch.setattr(core, "guest_exec", lambda _vm, command, **__: next(slow, 3) if lost and "exit 3" in command else 0)
+    monkeypatch.setattr(core, "write_guest", lambda *_: None)
+    busy: list[bool] = []
+
+    def read(_vm: core.Vm, path: str) -> bytes | None:
+        if len(busy) < 3:
+            busy.append(vm.busy())
+        return (b"0" if path.endswith("exit") else b"done") if now[0] > 300 else None
+
+    monkeypatch.setattr(core, "read_guest", read)
+    if ends is None:
+        assert core.desktop_exec(vm, "test", timeout=600, capture=True) == (0, "done")
+    else:
+        with pytest.raises(SystemExit, match=ends[1]):
+            core.desktop_exec(vm, "test", timeout=600, capture=True)
+        assert now[0] <= ends[0]
+    assert busy == [True] * 3
 
 
 def test_only_starting_a_local_vm_needs_kvm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

@@ -560,6 +560,15 @@ class Vm:
             return guest_ready(self)
         return self.inspect() == (True, str(home_dir().resolve()))
 
+    def running_since(self, started: float) -> bool:
+        """Whether the VM still runs as it was started then. A container runtime without an answer says nothing against it."""
+        try:
+            return self.running() and (self.external or self.started == started)
+        except RuntimeError:
+            return True
+        except OSError:
+            return False
+
     def inspect(self) -> tuple[bool, str] | None:
         """Whether the VM's container runs and which data directory it belongs to, or None when there is none.
 
@@ -1251,7 +1260,8 @@ def desktop_exec(
 ) -> int | tuple[int, str]:
     """Run a command as user `ci` inside the logged-in graphical desktop session.
 
-    In Windows, what detached and failed ones left behind goes away after a day.
+    In Windows, what detached and failed ones left behind goes away after a day. The wait for one ends when its VM is gone, and
+    after every silence that was a restart of Windows. A machine on another host may be silent for 2 minutes.
 
     @agent gemini-4-neon
     @agent claude-opus-5-6
@@ -1308,15 +1318,36 @@ def desktop_exec(
     if detach:
         return (0, "") if capture else 0
     deadline = time.time() + timeout if timeout else None
-    while not (code_raw := read_guest(vm, f"{folder}\\exit")):
-        if deadline and time.time() > deadline:
-            pid = (read_guest(vm, f"{folder}\\pid") or b"").decode("utf-8-sig").strip()
-            if pid:
-                guest_exec(vm, f"taskkill.exe /PID {pid} /T /F", stream=False)
-            msg = f"timed out after {timeout} s; killed the command; log: {folder}\\out.log"
-            print(f"agent-vm: {msg}", file=sys.stderr)
-            return (124, msg) if capture else 124
-        time.sleep(1.0)
+    started, looked, heard = vm.started, time.monotonic(), time.monotonic()
+    gone = f"{vm.name} stopped or was restarted while the command ran"
+    lost = (
+        f"if (-not (Get-Process -Id (Get-Content '{folder}\\pid') -ErrorAction SilentlyContinue | "
+        f"Where-Object StartTime -lt (Get-Item '{folder}\\pid').LastWriteTime) -and "
+        f"-not (Test-Path '{folder}\\exit')) {{ exit 3 }}"
+    )
+    with vm.in_use():
+        while not (code_raw := read_guest(vm, f"{folder}\\exit")):
+            if deadline and time.time() > deadline:
+                pid = (read_guest(vm, f"{folder}\\pid") or b"").decode("utf-8-sig").strip()
+                if pid:
+                    guest_exec(vm, f"taskkill.exe /PID {pid} /T /F", stream=False)
+                msg = f"timed out after {timeout} s; killed the command; log: {folder}\\out.log"
+                print(f"agent-vm: {msg}", file=sys.stderr)
+                return (124, msg) if capture else 124
+            if time.monotonic() - looked > 10:
+                looked = time.monotonic()
+                if not vm.ssh and not vm.running_since(started):
+                    die(gone)
+                with contextlib.suppress(OSError, RuntimeError, ValueError):
+                    if guest_ready(vm):
+                        verdict = guest_exec(vm, lost, timeout=60, stream=False) if looked - heard > 15 else 0
+                        if verdict == 3:
+                            die(gone)
+                        if verdict != 124:
+                            heard = looked
+                if vm.ssh and looked - heard > 120:
+                    die(f"{vm.name} gives no answer, but the command may still run; log: {folder}\\out.log")
+            time.sleep(1.0)
     output = (read_guest(vm, f"{folder}\\out.log") or b"").decode("utf-8-sig", "replace")
     guest_exec(vm, f"Remove-Item -Recurse -Force '{folder}'", stream=False)
     code = int(code_raw.decode("utf-8-sig").strip() or 1)

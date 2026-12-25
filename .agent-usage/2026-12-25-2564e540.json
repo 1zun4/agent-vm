@@ -1,0 +1,13 @@
+{
+  "date": "2026-12-25",
+  "change": "fix: desktop commands of stopped vms",
+  "tool": "claude-code",
+  "models": [
+    {
+      "model": "claude-opus-5-6",
+      "provider": "anthropic",
+      "tokens": { "input": 6, "cachedInput": 2170092, "cacheWrite": 11246, "output": 9973 },
+      "usd": 0.69
+    }
+  ]
+}
